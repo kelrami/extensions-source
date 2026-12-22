@@ -171,7 +171,7 @@ abstract class SenkuroCustom :
         }
         .build()
 
-    // Специальные заголовки — ТОЛЬКО для fallback-запросов mangaTachiyomi*
+    // Специальные заголовки — ТОЛЬКО для поиска и fallback-запросов mangaTachiyomi*
     private fun tachiHeaders(backend: Backend): Headers = headers.newBuilder()
         .removeAll("Origin")
         .removeAll("Referer")
@@ -336,11 +336,16 @@ abstract class SenkuroCustom :
             }
             return fetchBySearchQueryMulti(
                 backends = searchBackends,
+                page = page,
                 query = cleanQuery,
+                orderField = orderField,
+                orderDirection = orderDirection,
                 types = includeTypes to excludeTypes,
+                formats = includeFormats to excludeFormats,
                 statuses = includeStatus to excludeStatus,
                 translationStatuses = includeTranslation to excludeTranslation,
                 ratings = includeRating to excludeRating,
+                labels = includeLabels to excludeLabels,
             )
         }
 
@@ -360,16 +365,33 @@ abstract class SenkuroCustom :
 
     private suspend fun fetchBySearchQueryMulti(
         backends: List<Backend>,
+        page: Int,
         query: String,
+        orderField: String,
+        orderDirection: String,
         types: Pair<List<String>, List<String>>,
+        formats: Pair<List<String>, List<String>>,
         statuses: Pair<List<String>, List<String>>,
         translationStatuses: Pair<List<String>, List<String>>,
         ratings: Pair<List<String>, List<String>>,
+        labels: Pair<List<String>, List<String>>,
     ): MangasPage = coroutineScope {
         val deferred = backends.map { backend ->
             async {
                 safeCall {
-                    fetchBySearchQuery(backend, query, types, statuses, translationStatuses, ratings)
+                    fetchBySearchQuery(
+                        backend = backend,
+                        page = page,
+                        query = query,
+                        orderField = orderField,
+                        orderDirection = orderDirection,
+                        types = types,
+                        formats = formats,
+                        statuses = statuses,
+                        translationStatuses = translationStatuses,
+                        ratings = ratings,
+                        labels = labels,
+                    )
                 }
             }
         }
@@ -381,50 +403,60 @@ abstract class SenkuroCustom :
         }
 
         val merged = mergeAndDeduplicate(pages.map { it.mangas })
-        MangasPage(merged, hasNextPage = false)
+        val hasNext = pages.any { it.hasNextPage }
+        MangasPage(merged, hasNext)
     }
 
     private suspend fun fetchBySearchQuery(
         backend: Backend,
+        page: Int,
         query: String,
+        orderField: String,
+        orderDirection: String,
         types: Pair<List<String>, List<String>>,
+        formats: Pair<List<String>, List<String>>,
         statuses: Pair<List<String>, List<String>>,
         translationStatuses: Pair<List<String>, List<String>>,
         ratings: Pair<List<String>, List<String>>,
+        labels: Pair<List<String>, List<String>>,
     ): MangasPage {
-        val variables = buildJsonObject {
-            put("query", query)
-            put("type", "MANGA")
+        val offset = (page - 1) * TACHI_OFFSET_COUNT
+        val tachiOrderField = when (orderField) {
+            "SCORE" -> "SCORE"
+            else -> "POPULARITY_SCORE"
         }
-        val data = graphqlCall<SearchData>(backend, "search", Hashes.SEARCH, variables)
 
-        val mangas = data.search.edges
-            .map { it.node }
-            .onEach { node ->
-                if (node.id.isNotBlank()) slugToIdCache["${backend.name}|${node.slug}"] = node.id
-            }
-            .filter { node ->
-                matchesTriFilter(node.mangaType, types) &&
-                    matchesTriFilter(node.mangaStatus, statuses) &&
-                    matchesTriFilter(node.translitionStatus, translationStatuses) &&
-                    matchesTriFilter(node.mangaRating, ratings)
-            }
-            .map { node ->
-                SManga.create().apply {
-                    url = encodeMangaUrl(backend, node.slug)
-                    title = node.titles.pickPreferred(node.originalName)
-                    thumbnailUrl = node.cover.pickCover()
-                }
-            }
+        val variables = TachiSearchVariables(
+            query = query,
+            type = TachiExcludeInclude(types.first, types.second).takeIf { it.isNotEmpty() },
+            status = TachiExcludeInclude(statuses.first, statuses.second).takeIf { it.isNotEmpty() },
+            rating = TachiExcludeInclude(ratings.first, ratings.second).takeIf { it.isNotEmpty() },
+            format = TachiExcludeInclude(formats.first, formats.second).takeIf { it.isNotEmpty() },
+            translationStatus = TachiExcludeInclude(translationStatuses.first, translationStatuses.second).takeIf { it.isNotEmpty() },
+            label = TachiExcludeInclude(labels.first, labels.second).takeIf { it.isNotEmpty() },
+            orderBy = TachiOrderByDto(direction = orderDirection, field = tachiOrderField),
+            offset = offset,
+        )
 
-        return MangasPage(mangas, hasNextPage = false)
-    }
+        val data = tachiGraphQL(
+            backend,
+            graphQLBody(
+                operationName = "searchTachiyomiManga",
+                query = TACHI_SEARCH_QUERY,
+                variables = variables,
+            ),
+        ).parseGraphQLAs<TachiSearchResponseDto>()
 
-    private fun matchesTriFilter(value: String?, filter: Pair<List<String>, List<String>>): Boolean {
-        val (include, exclude) = filter
-        if (include.isNotEmpty() && value !in include) return false
-        if (exclude.isNotEmpty() && value in exclude) return false
-        return true
+        val mangas = data.mangaTachiyomiSearch.mangas.map { m ->
+            if (m.id.isNotBlank()) slugToIdCache["${backend.name}|${m.slug}"] = m.id
+            SManga.create().apply {
+                url = encodeMangaUrl(backend, m.slug)
+                title = m.titles.pickPreferred(m.originalName?.content)
+                thumbnailUrl = m.cover.pickCover()
+            }
+        }
+
+        return MangasPage(mangas, hasNextPage = mangas.size >= TACHI_OFFSET_COUNT)
     }
 
     private suspend fun fetchCatalogMulti(
@@ -1073,6 +1105,7 @@ abstract class SenkuroCustom :
         private const val SKG_PREFIX = "skg::"
         private const val TACHI_SENKURO_PREFIX = "tachi::"
         private const val TACHI_SKG_PREFIX = "tachiskg::"
+        private const val TACHI_OFFSET_COUNT = 10
 
         private const val ROOT_THEMES = "TEFCRUw6NQ"
         private const val ROOT_SETTING = "TEFCRUw6NA"
