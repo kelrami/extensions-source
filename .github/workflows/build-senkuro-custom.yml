@@ -2,10 +2,6 @@ name: Build Senkuro Custom
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'src/ru/senkurocustom/**'
-      - '.github/workflows/build-senkuro-custom.yml'
 
 jobs:
   build:
