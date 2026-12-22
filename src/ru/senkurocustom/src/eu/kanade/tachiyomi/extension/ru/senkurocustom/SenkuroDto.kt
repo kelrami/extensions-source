@@ -27,7 +27,7 @@ data class PersistedExtensions(
 @Serializable
 data class PersistedQuery(
     val sha256Hash: String,
-    val version: Int = 1,
+    val version: Int,
 )
 
 @Serializable
