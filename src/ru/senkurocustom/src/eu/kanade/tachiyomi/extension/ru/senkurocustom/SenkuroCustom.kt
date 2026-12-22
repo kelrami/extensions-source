@@ -12,7 +12,7 @@ import keiyoushi.source.model.SManga
 import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonRequestBody
-import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -44,9 +44,9 @@ abstract class SenkuroCustom : KeiSource() {
     // Простой кэш курсоров для пагинации каталога (key -> (page -> cursor))
     private val cursorCache = mutableMapOf<String, MutableMap<Int, String?>>()
 
-    override fun headersBuilder(): Headers.Builder = super.headersBuilder()
-        .add("Origin", baseUrl)
-        .add("Referer", "$baseUrl/")
+    override fun Headers.Builder.configureHeaders(): Headers.Builder = apply {
+        add("Origin", baseUrl)
+    }
 
     private suspend inline fun <reified T> graphqlCall(
         operationName: String,
@@ -190,7 +190,7 @@ abstract class SenkuroCustom : KeiSource() {
             SManga.create().apply {
                 url = node.slug
                 title = node.titles.pickPreferred(node.originalName?.content)
-                thumbnail_url = node.cover?.original?.url ?: node.cover?.main?.url ?: node.cover?.preview?.url
+                thumbnailUrl = node.cover?.original?.url ?: node.cover?.main?.url ?: node.cover?.preview?.url
             }
         }
         return MangasPage(mangas, connection.pageInfo.hasNextPage)
@@ -245,7 +245,7 @@ abstract class SenkuroCustom : KeiSource() {
     private fun MangaDetailDto.toSManga(): SManga = SManga.create().apply {
         url = slug
         title = titles.pickPreferred(originalName?.content)
-        thumbnail_url = cover?.original?.url ?: cover?.main?.url ?: cover?.preview?.url
+        thumbnailUrl = cover?.original?.url ?: cover?.main?.url ?: cover?.preview?.url
         description = localizations
             .firstOrNull { it.lang.equals("RU", ignoreCase = true) }
             ?.description
@@ -300,7 +300,7 @@ abstract class SenkuroCustom : KeiSource() {
                 val ch = edge.node
                 result += SChapter.create().apply {
                     url = ch.slug
-                    chapter_number = ch.number.toFloatOrNull() ?: -1f
+                    chapterNumber = ch.number.toFloatOrNull() ?: -1f
                     name = buildString {
                         if (!ch.volume.isNullOrBlank()) {
                             append("Том ${ch.volume} ")
@@ -310,8 +310,8 @@ abstract class SenkuroCustom : KeiSource() {
                             append(" — ${ch.name}")
                         }
                     }
-                    date_upload = parseIsoDate(ch.createdAt)
-                    scanlator = ch.teamIds.mapNotNull { teamNames[it] }.joinToString().ifBlank { null }
+                    dateUpload = parseIsoDate(ch.createdAt)
+                    scanlators = ch.teamIds.mapNotNull { teamNames[it] }
                 }
             }
 
@@ -352,7 +352,7 @@ abstract class SenkuroCustom : KeiSource() {
 
     // ── Filters ──────────────────────────────────────────────────────────────
 
-    override fun getFilterList(): FilterList = FilterList(
+    override fun getFilterList(data: JsonElement?): FilterList = FilterList(
         SortFilter(),
         TypeFilter(),
         StatusFilter(),
