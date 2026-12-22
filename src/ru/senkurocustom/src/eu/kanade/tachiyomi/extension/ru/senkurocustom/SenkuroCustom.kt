@@ -81,10 +81,16 @@ abstract class SenkuroCustom : KeiSource() {
     // Кэш backend|slug -> mangaId для быстрого fallback
     private val slugToIdCache = ConcurrentHashMap<String, String>()
 
-    // Обычные браузерные заголовки (БЕЗ App-Id / App-Version, чтобы не включать задержку глав)
+    // Обычные браузерные заголовки (для Senkuro БЕЗ App-Id, чтобы не было задержки глав;
+    // для Senkognito добавляем App-Id, чтобы веб-API отдавал 18+ / EXPLICIT тайтлы)
     private fun webHeaders(backend: Backend): Headers = headers.newBuilder()
         .set("Origin", backend.siteUrl)
         .set("Referer", "${backend.siteUrl}/")
+        .apply {
+            if (backend == Backend.SENKOGNITO) {
+                set("App-Id", backend.appId)
+            }
+        }
         .build()
 
     // Специальные заголовки — ТОЛЬКО для fallback-запросов mangaTachiyomi*
