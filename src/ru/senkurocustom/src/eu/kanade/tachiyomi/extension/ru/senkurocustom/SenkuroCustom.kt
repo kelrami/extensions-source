@@ -5,14 +5,18 @@ import eu.kanade.tachiyomi.source.model.FilterList
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
 import keiyoushi.network.post
+import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
 import keiyoushi.source.model.MangasPage
 import keiyoushi.source.model.Page
 import keiyoushi.source.model.SChapter
 import keiyoushi.source.model.SManga
 import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.graphQLBody
 import keiyoushi.utils.parseAs
+import keiyoushi.utils.parseGraphQLAs
 import keiyoushi.utils.toJsonRequestBody
+import keiyoushi.utils.tryParseZonedDateTime
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -24,9 +28,13 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import okhttp3.Headers
 import okhttp3.HttpUrl
-import java.time.LocalDateTime
+import okhttp3.OkHttpClient
+import okhttp3.RequestBody
+import okhttp3.Response
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 @Source
 abstract class SenkuroCustom : KeiSource() {
@@ -35,6 +43,8 @@ abstract class SenkuroCustom : KeiSource() {
         get() = "https://api.${baseUrl.removePrefix("https://").removePrefix("http://").trimEnd('/')}/graphql"
 
     override val supportsFilterFetching = true
+
+    override fun OkHttpClient.Builder.configureClient() = rateLimit(3)
 
     // Хэши Persisted Queries, снятые с senkuro.com
     private object Hashes {
@@ -46,12 +56,28 @@ abstract class SenkuroCustom : KeiSource() {
         const val FETCH_FILTERS = "1e4fb028e6a80b23b4f6840159e2b9cbfb8b19da4341ebc064d4e74bf8daa9a3"
     }
 
-    // Простой кэш курсоров для пагинации каталога (key -> (page -> cursor))
-    private val cursorCache = mutableMapOf<String, MutableMap<Int, String?>>()
+    private val dateFormat = DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneOffset.UTC)
 
+    // Кэш курсоров для пагинации каталога (key -> (page -> cursor))
+    private val cursorCache = ConcurrentHashMap<String, ConcurrentHashMap<Int, String?>>()
+
+    // Кэш slug -> id, чтобы fallback срабатывал без лишних поисковых запросов
+    private val slugToIdCache = ConcurrentHashMap<String, String>()
+
+    // Обычные браузерные заголовки (БЕЗ App-Id / App-Version, чтобы не включать задержку глав)
     override fun Headers.Builder.configureHeaders(): Headers.Builder = apply {
         add("Origin", baseUrl)
     }
+
+    // Специальные заголовки — ТОЛЬКО для fallback-запросов mangaTachiyomi*
+    private fun tachiHeaders(): Headers = headers.newBuilder()
+        .removeAll("Origin")
+        .removeAll("Referer")
+        .set("User-Agent", "Tachiyomi (+https://github.com/keiyoushi/extensions-source)")
+        .set("Content-Type", "application/json")
+        .set("App-Id", "4026531840100")
+        .set("App-Version", "060626")
+        .build()
 
     private suspend inline fun <reified T> graphqlCall(
         operationName: String,
@@ -75,6 +101,9 @@ abstract class SenkuroCustom : KeiSource() {
         return parsed.data ?: throw IllegalStateException("Empty data in $operationName")
     }
 
+    private suspend fun tachiGraphQL(body: RequestBody): Response =
+        client.post(apiUrl, tachiHeaders(), Fetch.XHR, body)
+
     // ── Catalog / Search ─────────────────────────────────────────────────────
 
     override suspend fun getPopularMangaList(page: Int): MangasPage =
@@ -88,6 +117,8 @@ abstract class SenkuroCustom : KeiSource() {
         var orderDirection = "DESC"
         val includeTypes = mutableListOf<String>()
         val excludeTypes = mutableListOf<String>()
+        val includeFormats = mutableListOf<String>()
+        val excludeFormats = mutableListOf<String>()
         val includeStatus = mutableListOf<String>()
         val excludeStatus = mutableListOf<String>()
         val includeTranslation = mutableListOf<String>()
@@ -97,47 +128,33 @@ abstract class SenkuroCustom : KeiSource() {
         val includeLabels = mutableListOf<String>()
         val excludeLabels = mutableListOf<String>()
 
+        fun collect(group: Filter.Group<out Filter.TriState>, inc: MutableList<String>, exc: MutableList<String>) {
+            group.state.forEach { opt ->
+                val value = when (opt) {
+                    is TriOption -> opt.value
+                    is LabelTriOption -> opt.slug
+                    else -> return@forEach
+                }
+                when (opt.state) {
+                    Filter.TriState.STATE_INCLUDE -> inc += value
+                    Filter.TriState.STATE_EXCLUDE -> exc += value
+                    else -> Unit
+                }
+            }
+        }
+
         filters.forEach { filter ->
             when (filter) {
                 is SortFilter -> {
                     orderField = filter.selectedField()
                     orderDirection = if (filter.state?.ascending == true) "ASC" else "DESC"
                 }
-                is TypeFilter -> filter.state.forEach {
-                    when (it.state) {
-                        Filter.TriState.STATE_INCLUDE -> includeTypes += it.value
-                        Filter.TriState.STATE_EXCLUDE -> excludeTypes += it.value
-                        else -> Unit
-                    }
-                }
-                is StatusFilter -> filter.state.forEach {
-                    when (it.state) {
-                        Filter.TriState.STATE_INCLUDE -> includeStatus += it.value
-                        Filter.TriState.STATE_EXCLUDE -> excludeStatus += it.value
-                        else -> Unit
-                    }
-                }
-                is TranslationStatusFilter -> filter.state.forEach {
-                    when (it.state) {
-                        Filter.TriState.STATE_INCLUDE -> includeTranslation += it.value
-                        Filter.TriState.STATE_EXCLUDE -> excludeTranslation += it.value
-                        else -> Unit
-                    }
-                }
-                is RatingFilter -> filter.state.forEach {
-                    when (it.state) {
-                        Filter.TriState.STATE_INCLUDE -> includeRating += it.value
-                        Filter.TriState.STATE_EXCLUDE -> excludeRating += it.value
-                        else -> Unit
-                    }
-                }
-                is LabelFilter -> filter.state.forEach {
-                    when (it.state) {
-                        Filter.TriState.STATE_INCLUDE -> includeLabels += it.value
-                        Filter.TriState.STATE_EXCLUDE -> excludeLabels += it.value
-                        else -> Unit
-                    }
-                }
+                is TypeFilter -> collect(filter, includeTypes, excludeTypes)
+                is FormatFilter -> collect(filter, includeFormats, excludeFormats)
+                is StatusFilter -> collect(filter, includeStatus, excludeStatus)
+                is TranslationStatusFilter -> collect(filter, includeTranslation, excludeTranslation)
+                is RatingFilter -> collect(filter, includeRating, excludeRating)
+                is LabelGroupFilter -> collect(filter, includeLabels, excludeLabels)
                 else -> Unit
             }
         }
@@ -159,6 +176,7 @@ abstract class SenkuroCustom : KeiSource() {
             orderField = orderField,
             orderDirection = orderDirection,
             types = includeTypes to excludeTypes,
+            formats = includeFormats to excludeFormats,
             statuses = includeStatus to excludeStatus,
             translationStatuses = includeTranslation to excludeTranslation,
             ratings = includeRating to excludeRating,
@@ -181,6 +199,9 @@ abstract class SenkuroCustom : KeiSource() {
 
         val mangas = data.search.edges
             .map { it.node }
+            .onEach { node ->
+                if (node.id.isNotBlank()) slugToIdCache[node.slug] = node.id
+            }
             .filter { node ->
                 matchesTriFilter(node.mangaType, types) &&
                     matchesTriFilter(node.mangaStatus, statuses) &&
@@ -210,24 +231,24 @@ abstract class SenkuroCustom : KeiSource() {
         orderField: String,
         orderDirection: String,
         types: Pair<List<String>, List<String>> = emptyList<String>() to emptyList(),
+        formats: Pair<List<String>, List<String>> = emptyList<String>() to emptyList(),
         statuses: Pair<List<String>, List<String>> = emptyList<String>() to emptyList(),
         translationStatuses: Pair<List<String>, List<String>> = emptyList<String>() to emptyList(),
         ratings: Pair<List<String>, List<String>> = emptyList<String>() to emptyList(),
         labels: Pair<List<String>, List<String>> = emptyList<String>() to emptyList(),
     ): MangasPage {
-        val cacheKey = listOf(orderField, orderDirection, types, statuses, translationStatuses, ratings, labels).joinToString("|")
-        val pageMap = cursorCache.getOrPut(cacheKey) { mutableMapOf(1 to null) }
+        val cacheKey = listOf(orderField, orderDirection, types, formats, statuses, translationStatuses, ratings, labels).joinToString("|")
+        val pageMap = cursorCache.getOrPut(cacheKey) { ConcurrentHashMap() }
         if (page == 1) {
             pageMap.clear()
-            pageMap[1] = null
         }
-        val afterCursor = pageMap[page]
+        val afterCursor = if (page == 1) null else pageMap[page]
 
         val variables = buildJsonObject {
             put("after", afterCursor?.let(::JsonPrimitive) ?: JsonNull)
             put("bookmarkCollections", filterBlock())
             put("chapters", JsonObject(emptyMap()))
-            put("format", filterBlock())
+            put("format", filterBlock(formats.first, formats.second))
             put("label", filterBlock(labels.first, labels.second))
             put("orderDirection", orderDirection)
             put("orderField", orderField)
@@ -250,6 +271,7 @@ abstract class SenkuroCustom : KeiSource() {
 
         val mangas = connection.edges.map { edge ->
             val node = edge.node
+            if (node.id.isNotBlank()) slugToIdCache[node.slug] = node.id
             SManga.create().apply {
                 url = node.slug
                 title = node.titles.pickPreferred(node.originalName?.content)
@@ -267,14 +289,17 @@ abstract class SenkuroCustom : KeiSource() {
         put("exclude", buildJsonArray { exclude.forEach { add(JsonPrimitive(it)) } })
     }
 
-    // ── Details / Chapters ───────────────────────────────────────────────────
+    // ── Details / Chapters (Web first + automatic fallback) ──────────────────
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
         val segments = url.pathSegments.filter { it.isNotEmpty() }
         val mangaIndex = segments.indexOf("manga")
         val slug = segments.getOrNull(mangaIndex + 1) ?: return null
-        val detail = fetchMangaDetail(slug) ?: return null
-        return detail.toSManga()
+
+        fetchMangaDetail(slug)?.let { return it.toSManga() }
+
+        val mangaId = resolveMangaId(slug) ?: return null
+        return fetchTachiMangaDetail(mangaId)?.toSManga()
     }
 
     override suspend fun getMangaUpdate(
@@ -284,15 +309,26 @@ abstract class SenkuroCustom : KeiSource() {
         fetchChapters: Boolean,
     ): SMangaUpdate {
         val detail = fetchMangaDetail(manga.url)
+        if (detail != null) {
+            if (detail.id.isNotBlank()) slugToIdCache[detail.slug] = detail.id
+            val updatedManga = if (fetchDetails) detail.toSManga() else manga
+            val updatedChapters = if (fetchChapters) fetchAllChapters(detail) else chapters
+            return SMangaUpdate(manga = updatedManga, chapters = updatedChapters)
+        }
+
+        // Fallback для тайтлов, скрытых на вебе (например, the-devil-butler)
+        val mangaId = resolveMangaId(manga.url)
             ?: throw IllegalStateException("Manga not found: ${manga.url}")
 
-        val updatedManga = if (fetchDetails) detail.toSManga() else manga
-        val updatedChapters = if (fetchChapters) fetchAllChapters(detail) else chapters
+        val updatedManga = if (fetchDetails) {
+            fetchTachiMangaDetail(mangaId)?.toSManga()
+                ?: throw IllegalStateException("Manga not found: ${manga.url}")
+        } else {
+            manga
+        }
+        val updatedChapters = if (fetchChapters) fetchTachiChapters(mangaId) else chapters
 
-        return SMangaUpdate(
-            manga = updatedManga,
-            chapters = updatedChapters,
-        )
+        return SMangaUpdate(manga = updatedManga, chapters = updatedChapters)
     }
 
     private suspend fun fetchMangaDetail(slug: String): MangaDetailDto? {
@@ -300,26 +336,144 @@ abstract class SenkuroCustom : KeiSource() {
         return graphqlCall<FetchMangaData>("fetchManga", Hashes.FETCH_MANGA, variables).manga
     }
 
+    private suspend fun resolveMangaId(slug: String): String? {
+        slugToIdCache[slug]?.let { return it }
+
+        val queryText = slug.replace('-', ' ').trim()
+
+        val webSearch = runCatching {
+            graphqlCall<SearchData>(
+                "search",
+                Hashes.SEARCH,
+                buildJsonObject {
+                    put("query", queryText)
+                    put("type", "MANGA")
+                },
+            )
+        }.getOrNull()
+
+        webSearch?.search?.edges?.forEach { edge ->
+            val node = edge.node
+            if (node.id.isNotBlank()) slugToIdCache[node.slug] = node.id
+        }
+        slugToIdCache[slug]?.let { return it }
+
+        val tachiSearch = runCatching {
+            tachiGraphQL(
+                graphQLBody(
+                    operationName = "searchTachiyomiManga",
+                    query = TACHI_SEARCH_QUERY,
+                    variables = TachiSearchVariables(query = queryText, offset = 0),
+                ),
+            ).parseGraphQLAs<TachiSearchResponseDto>()
+        }.getOrNull()
+
+        tachiSearch?.mangaTachiyomiSearch?.mangas?.forEach { m ->
+            slugToIdCache[m.slug] = m.id
+        }
+        return slugToIdCache[slug]
+    }
+
+    private suspend fun fetchTachiMangaDetail(mangaId: String): TachiMangaDto? = tachiGraphQL(
+        graphQLBody(
+            operationName = "fetchTachiyomiManga",
+            query = TACHI_DETAILS_QUERY,
+            variables = TachiMangaVariables(mangaId = mangaId),
+        ),
+    ).parseGraphQLAs<TachiMangaInfoResponseDto>().mangaTachiyomiInfo
+
+    private suspend fun fetchTachiChapters(mangaId: String): List<SChapter> {
+        val data = tachiGraphQL(
+            graphQLBody(
+                operationName = "fetchTachiyomiChapters",
+                query = TACHI_CHAPTERS_QUERY,
+                variables = TachiChaptersVariables(mangaId = mangaId),
+            ),
+        ).parseGraphQLAs<TachiChaptersResponseDto>().mangaTachiyomiChapters
+
+        val teamsMap = data.teams.associateBy { it.id }
+
+        return data.chapters.map { ch ->
+            SChapter.create().apply {
+                url = "$TACHI_CHAPTER_PREFIX$mangaId,,${ch.id},,${ch.slug}"
+                chapterNumber = ch.number.toFloatOrNull() ?: -1f
+                name = buildChapterName(ch.volume, ch.number, ch.name)
+                dateUpload = dateFormat.tryParseZonedDateTime(ch.updatedAt ?: ch.createdAt)
+                scanlators = ch.teamIds.mapNotNull { teamsMap[it]?.name }
+            }
+        }
+    }
+
     private fun MangaDetailDto.toSManga(): SManga = SManga.create().apply {
         url = slug
         title = titles.pickPreferred(originalName?.content)
         thumbnailUrl = cover?.original?.url ?: cover?.main?.url ?: cover?.preview?.url
+        author = mainStaff
+            .filter { staff -> staff.roles.any { it == "STORY" || it == "STORY_AND_ART" || it == "ORIGINAL_CREATOR" } }
+            .joinToString { it.person.name }
+            .ifBlank { null }
+        artist = mainStaff
+            .filter { staff -> staff.roles.any { it == "ART" || it == "STORY_AND_ART" } }
+            .joinToString { it.person.name }
+            .ifBlank { null }
         description = localizations
             .firstOrNull { it.lang.equals("RU", ignoreCase = true) }
             ?.description
             ?.let(::extractTiptapText)
             ?.ifBlank { null }
             ?: localizations.firstOrNull()?.description?.let(::extractTiptapText)
-        status = when (this@toSManga.status) {
-            "ONGOING" -> SManga.Status.ONGOING
-            "FINISHED" -> SManga.Status.COMPLETED
-            "HIATUS" -> SManga.Status.ON_HIATUS
-            "CANCELLED" -> SManga.Status.CANCELLED
-            else -> SManga.Status.UNKNOWN
-        }
-        genres = labels.mapNotNull { label ->
-            label.titles.pickPreferred(label.slug).ifBlank { null }
-        }
+        status = parseStatus(this@toSManga.status)
+        genres = buildGenres(type, rating, formats, labels)
+    }
+
+    private fun TachiMangaDto.toSManga(): SManga = SManga.create().apply {
+        url = slug
+        title = titles.pickPreferred(originalName?.content)
+        thumbnailUrl = cover?.original?.url
+        author = mainStaff
+            .filter { staff -> staff.roles.any { it == "STORY" || it == "STORY_AND_ART" || it == "ORIGINAL_CREATOR" } }
+            .joinToString { it.person.name }
+            .ifBlank { null }
+        artist = mainStaff
+            .filter { staff -> staff.roles.any { it == "ART" || it == "STORY_AND_ART" } }
+            .joinToString { it.person.name }
+            .ifBlank { null }
+        description = buildString {
+            val altNames = alternativeNames.joinToString(" / ") { it.content }
+            if (altNames.isNotEmpty()) {
+                append("Альтернативные названия:\n", altNames, "\n\n")
+            }
+            val desc = localizations.firstOrNull { it.lang.equals("RU", ignoreCase = true) }?.description
+                ?: localizations.firstOrNull()?.description
+            append(desc.orEmpty())
+        }.trim().ifBlank { null }
+        status = parseStatus(this@toSManga.status)
+        genres = buildGenres(type, rating, formats, labels)
+    }
+
+    private fun parseStatus(raw: String?): SManga.Status = when (raw) {
+        "FINISHED" -> SManga.Status.COMPLETED
+        "ONGOING", "ANNOUNCE" -> SManga.Status.ONGOING
+        "HIATUS" -> SManga.Status.ON_HIATUS
+        "CANCELLED" -> SManga.Status.CANCELLED
+        else -> SManga.Status.UNKNOWN
+    }
+
+    private fun buildGenres(
+        type: String?,
+        rating: String?,
+        formats: List<String>,
+        labels: List<LabelDto>,
+    ): List<String> = buildList {
+        getTypeDisplayName(type)?.let(::add)
+        getAgeDisplayName(rating)?.let(::add)
+        formats.mapNotNull(::getFormatDisplayName).forEach(::add)
+        labels.mapNotNull { label ->
+            label.titles.pickPreferred(label.slug)
+                .trim()
+                .replaceFirstChar { ch -> if (ch.isLowerCase()) ch.titlecase(Locale.getDefault()) else ch.toString() }
+                .ifBlank { null }
+        }.forEach(::add)
     }
 
     private suspend fun fetchAllChapters(detail: MangaDetailDto): List<SChapter> {
@@ -328,7 +482,6 @@ abstract class SenkuroCustom : KeiSource() {
             ?: detail.branches.firstOrNull()
             ?: return emptyList()
 
-        // Карта teamId -> teamName из primaryTeamActivities и teamActivities
         val teamNames = buildMap {
             (branch.primaryTeamActivities + branch.teamActivities).forEach { act ->
                 act.team?.let { put(it.id, it.name) }
@@ -359,16 +512,8 @@ abstract class SenkuroCustom : KeiSource() {
                 result += SChapter.create().apply {
                     url = ch.slug
                     chapterNumber = ch.number.toFloatOrNull() ?: -1f
-                    name = buildString {
-                        if (!ch.volume.isNullOrBlank()) {
-                            append("Том ${ch.volume} ")
-                        }
-                        append("Глава ${ch.number}")
-                        if (!ch.name.isNullOrBlank()) {
-                            append(" — ${ch.name}")
-                        }
-                    }
-                    dateUpload = parseIsoDate(ch.createdAt)
+                    name = buildChapterName(ch.volume, ch.number, ch.name)
+                    dateUpload = dateFormat.tryParseZonedDateTime(ch.createdAt)
                     scanlators = ch.teamIds.mapNotNull { teamNames[it] }
                 }
             }
@@ -379,18 +524,36 @@ abstract class SenkuroCustom : KeiSource() {
         return result
     }
 
-    private fun parseIsoDate(raw: String?): Long {
-        if (raw.isNullOrBlank()) return 0L
-        return runCatching {
-            LocalDateTime.parse(raw, DateTimeFormatter.ISO_LOCAL_DATE_TIME)
-                .toInstant(ZoneOffset.UTC)
-                .toEpochMilli()
-        }.getOrDefault(0L)
+    private fun buildChapterName(volume: String?, number: String, title: String?): String = buildString {
+        if (!volume.isNullOrBlank()) {
+            append("Том $volume ")
+        }
+        append("Глава $number")
+        if (!title.isNullOrBlank()) {
+            append(" — $title")
+        }
     }
 
     // ── Pages ────────────────────────────────────────────────────────────────
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
+        if (chapter.url.startsWith(TACHI_CHAPTER_PREFIX)) {
+            val parts = chapter.url.removePrefix(TACHI_CHAPTER_PREFIX).split(",,")
+            val mangaId = parts.getOrNull(0) ?: ""
+            val chapterId = parts.getOrNull(1) ?: ""
+            val pagesDto = tachiGraphQL(
+                graphQLBody(
+                    operationName = "fetchTachiyomiChapterPages",
+                    query = TACHI_PAGES_QUERY,
+                    variables = TachiChapterPagesVariables(mangaId = mangaId, chapterId = chapterId),
+                ),
+            ).parseGraphQLAs<TachiChapterPagesResponseDto>().mangaTachiyomiChapterPages.pages
+
+            return pagesDto.mapIndexed { index, page ->
+                Page(index, imageUrl = page.url)
+            }
+        }
+
         val variables = buildJsonObject {
             put("cdnQuality", "auto")
             put("slug", chapter.url)
@@ -414,15 +577,21 @@ abstract class SenkuroCustom : KeiSource() {
         val data = graphqlCall<FetchFiltersData>("fetchMangaFilters", Hashes.FETCH_FILTERS)
         return buildJsonArray {
             data.allLabels
-                .map { label -> label.slug to label.titles.pickPreferred(label.slug) }
-                .filter { (slug, name) -> slug.isNotBlank() && name.isNotBlank() }
+                .map { label ->
+                    val name = label.titles.pickPreferred(label.slug)
+                        .trim()
+                        .replaceFirstChar { ch -> if (ch.isLowerCase()) ch.titlecase(Locale.getDefault()) else ch.toString() }
+                    Triple(label.slug, name, label.rootId.orEmpty())
+                }
+                .filter { (slug, name, _) -> slug.isNotBlank() && name.isNotBlank() }
                 .distinctBy { it.first }
                 .sortedBy { it.second.lowercase() }
-                .forEach { (slug, name) ->
+                .forEach { (slug, name, rootId) ->
                     add(
                         buildJsonObject {
                             put("slug", slug)
                             put("name", name)
+                            put("rootId", rootId)
                         },
                     )
                 }
@@ -434,18 +603,34 @@ abstract class SenkuroCustom : KeiSource() {
             val obj = el as? JsonObject ?: return@mapNotNull null
             val slug = (obj["slug"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
             val name = (obj["name"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
-            TriOption(name, slug)
+            val rootId = (obj["rootId"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            LabelTriOption(name, slug, rootId)
         }.orEmpty()
 
         return FilterList(
             buildList {
                 add(SortFilter())
                 add(TypeFilter())
+                add(FormatFilter())
                 add(StatusFilter())
                 add(TranslationStatusFilter())
                 add(RatingFilter())
+
                 if (labels.isNotEmpty()) {
-                    add(LabelFilter(labels))
+                    val themes = labels.filter { it.rootId == ROOT_THEMES }
+                    val setting = labels.filter { it.rootId == ROOT_SETTING }
+                    val elements = labels.filter { it.rootId == ROOT_ELEMENTS }
+                    val traits = labels.filter { it.rootId == ROOT_TRAITS }
+                    val demo = labels.filter { it.rootId == ROOT_DEMOGRAPHY }
+                    val knownRoots = setOf(ROOT_THEMES, ROOT_SETTING, ROOT_ELEMENTS, ROOT_TRAITS, ROOT_DEMOGRAPHY)
+                    val other = labels.filter { it.rootId !in knownRoots }
+
+                    if (themes.isNotEmpty()) add(LabelGroupFilter("Темы", themes))
+                    if (setting.isNotEmpty()) add(LabelGroupFilter("Сеттинг", setting))
+                    if (elements.isNotEmpty()) add(LabelGroupFilter("Элементы", elements))
+                    if (traits.isNotEmpty()) add(LabelGroupFilter("Черты", traits))
+                    if (demo.isNotEmpty()) add(LabelGroupFilter("Демография", demo))
+                    if (other.isNotEmpty()) add(LabelGroupFilter("Жанры и теги", other))
                 }
             },
         )
@@ -453,7 +638,7 @@ abstract class SenkuroCustom : KeiSource() {
 
     private class SortFilter : Filter.Sort(
         "Сортировка",
-        arrayOf("Популярность", "Последняя глава"),
+        arrayOf("По популярности", "Последняя глава"),
         Selection(index = 0, ascending = false),
     ) {
         fun selectedField(): String = when (state?.index) {
@@ -463,6 +648,8 @@ abstract class SenkuroCustom : KeiSource() {
     }
 
     private class TriOption(name: String, val value: String) : Filter.TriState(name)
+    private class LabelTriOption(name: String, val slug: String, val rootId: String) : Filter.TriState(name)
+    private class LabelGroupFilter(name: String, options: List<LabelTriOption>) : Filter.Group<LabelTriOption>(name, options)
 
     private class TypeFilter : Filter.Group<TriOption>(
         "Тип",
@@ -470,24 +657,41 @@ abstract class SenkuroCustom : KeiSource() {
             TriOption("Манга", "MANGA"),
             TriOption("Манхва", "MANHWA"),
             TriOption("Маньхуа", "MANHUA"),
-            TriOption("Комикс", "COMIC"),
+            TriOption("Комикс", "COMICS"),
+            TriOption("OEL Манга", "OEL_MANGA"),
+            TriOption("РуМанга", "RU_MANGA"),
+        ),
+    )
+
+    private class FormatFilter : Filter.Group<TriOption>(
+        "Формат",
+        listOf(
+            TriOption("Сборник", "DIGEST"),
+            TriOption("Додзинси", "DOUJINSHI"),
+            TriOption("В цвете", "IN_COLOR"),
+            TriOption("Сингл", "SINGLE"),
+            TriOption("Веб", "WEB"),
+            TriOption("Вебтун", "WEBTOON"),
+            TriOption("Ёнкома", "YONKOMA"),
+            TriOption("Short", "SHORT"),
         ),
     )
 
     private class StatusFilter : Filter.Group<TriOption>(
         "Статус",
         listOf(
+            TriOption("Анонс", "ANNOUNCE"),
             TriOption("Онгоинг", "ONGOING"),
-            TriOption("Завершён", "FINISHED"),
-            TriOption("Приостановлен", "HIATUS"),
-            TriOption("Отменён", "CANCELLED"),
+            TriOption("Выпущено", "FINISHED"),
+            TriOption("Приостановлено", "HIATUS"),
+            TriOption("Отменено", "CANCELLED"),
         ),
     )
 
     private class TranslationStatusFilter : Filter.Group<TriOption>(
         "Статус перевода",
         listOf(
-            TriOption("В процессе", "IN_PROGRESS"),
+            TriOption("Переводится", "IN_PROGRESS"),
             TriOption("Завершён", "FINISHED"),
             TriOption("Заморожен", "FROZEN"),
             TriOption("Заброшен", "ABANDONED"),
@@ -495,17 +699,21 @@ abstract class SenkuroCustom : KeiSource() {
     )
 
     private class RatingFilter : Filter.Group<TriOption>(
-        "Рейтинг",
+        "Возрастное ограничение",
         listOf(
-            TriOption("Общий", "GENERAL"),
-            TriOption("13+", "SENSITIVE"),
+            TriOption("0+", "GENERAL"),
+            TriOption("12+", "SENSITIVE"),
             TriOption("16+", "QUESTIONABLE"),
             TriOption("18+", "EXPLICIT"),
         ),
     )
 
-    private class LabelFilter(options: List<TriOption>) : Filter.Group<TriOption>(
-        "Жанры и теги",
-        options,
-    )
+    companion object {
+        private const val TACHI_CHAPTER_PREFIX = "tachi::"
+        private const val ROOT_THEMES = "TEFCRUw6NQ"
+        private const val ROOT_SETTING = "TEFCRUw6NA"
+        private const val ROOT_ELEMENTS = "TEFCRUw6Ng"
+        private const val ROOT_TRAITS = "TEFCRUw6Mw"
+        private const val ROOT_DEMOGRAPHY = "TEFCRUw6Nw"
+    }
 }
