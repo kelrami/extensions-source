@@ -4,6 +4,7 @@ import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
 import keiyoushi.annotation.Source
 import keiyoushi.network.post
+import keiyoushi.network.Fetch
 import keiyoushi.source.KeiSource
 import keiyoushi.source.model.MangasPage
 import keiyoushi.source.model.Page
@@ -60,7 +61,7 @@ abstract class SenkuroCustom : KeiSource() {
                 persistedQuery = PersistedQuery(sha256Hash = sha256Hash, version = 1),
             ),
         )
-        val response = client.post(apiUrl, body = body.toJsonRequestBody())
+        val response = client.post(apiUrl, Fetch.XHR, body.toJsonRequestBody())
         val parsed = response.parseAs<GraphQLResponse<T>>()
         if (!parsed.errors.isNullOrEmpty()) {
             throw IllegalStateException(
