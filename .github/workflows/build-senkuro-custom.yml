@@ -29,7 +29,9 @@ jobs:
         run: chmod +x gradlew
 
       - name: Build Senkuro Custom
-        run: ./gradlew :src:ru:senkurocustom:assembleRelease
+        run: |
+          ./gradlew :src:ru:senkurocustom:spotlessApply
+          ./gradlew :src:ru:senkurocustom:assembleRelease
 
       - name: Upload extension artifacts
         uses: actions/upload-artifact@v7
