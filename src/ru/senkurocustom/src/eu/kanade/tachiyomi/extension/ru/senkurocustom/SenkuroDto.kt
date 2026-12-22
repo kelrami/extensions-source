@@ -131,16 +131,11 @@ data class SearchData(
 )
 
 @Serializable
-data class SearchMangaDto(
-    val id: String = "",
+data class TachiSearchMangaDto(
+    val id: String,
     val slug: String,
-    val originalName: String = "",
+    val originalName: I18nTitle? = null,
     val titles: List<I18nTitle> = emptyList(),
-    val mangaType: String? = null,
-    val mangaStatus: String? = null,
-    val mangaRating: String? = null,
-    val translitionStatus: String? = null,
-    val score: Double? = null,
     val cover: ImageDto? = null,
 )
 
@@ -327,8 +322,29 @@ data class TachiChapterPageDto(
 )
 
 @Serializable
+data class TachiExcludeInclude(
+    val include: List<String> = emptyList(),
+    val exclude: List<String> = emptyList(),
+) {
+    fun isNotEmpty(): Boolean = include.isNotEmpty() || exclude.isNotEmpty()
+}
+
+@Serializable
+data class TachiOrderByDto(
+    val direction: String,
+    val field: String,
+)
+
+@Serializable
 data class TachiSearchVariables(
     val query: String? = null,
+    val type: TachiExcludeInclude? = null,
+    val status: TachiExcludeInclude? = null,
+    val rating: TachiExcludeInclude? = null,
+    val format: TachiExcludeInclude? = null,
+    val translationStatus: TachiExcludeInclude? = null,
+    val label: TachiExcludeInclude? = null,
+    val orderBy: TachiOrderByDto? = null,
     val offset: Int? = 0,
 )
 
@@ -349,11 +365,36 @@ data class TachiChapterPagesVariables(
 )
 
 val TACHI_SEARCH_QUERY = $$"""
-query searchTachiyomiManga($query: String, $offset: Int) {
-  mangaTachiyomiSearch(query: $query, offset: $offset) {
+query searchTachiyomiManga(
+  $query: String,
+  $type: MangaTachiyomiSearchTypeFilter,
+  $status: MangaTachiyomiSearchStatusFilter,
+  $rating: MangaTachiyomiSearchRatingFilter,
+  $format: MangaTachiyomiSearchFormatFilter,
+  $translationStatus: MangaTachiyomiSearchTranslationStatusFilter,
+  $label: MangaTachiyomiSearchLabelFilter,
+  $orderBy: MangaTachiyomiOrder,
+  $offset: Int
+) {
+  mangaTachiyomiSearch(
+    query: $query,
+    type: $type,
+    status: $status,
+    rating: $rating,
+    format: $format,
+    translationStatus: $translationStatus,
+    label: $label,
+    orderBy: $orderBy,
+    offset: $offset
+  ) {
     mangas {
       id
       slug
+      originalName { lang content }
+      titles { lang content }
+      cover {
+        original { url }
+      }
     }
   }
 }
