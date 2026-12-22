@@ -223,20 +223,14 @@ abstract class SenkuroCustom : KeiSource() {
         val detail = fetchMangaDetail(manga.url)
             ?: throw IllegalStateException("Manga not found: ${manga.url}")
 
+        val updatedManga = if (fetchDetails) detail.toSManga() else manga
+        val updatedChapters = if (fetchChapters) fetchAllChapters(detail) else chapters
+
         return SMangaUpdate(
-            manga = if (fetchDetails) {
-                { detail.toSManga() }
-            } else {
-                null
-            },
-            chapters = if (fetchChapters) {
-                { fetchAllChapters(detail) }
-            } else {
-                null
-            },
+            manga = updatedManga,
+            chapters = updatedChapters,
         )
     }
-
     private suspend fun fetchMangaDetail(slug: String): MangaDetailDto? {
         val variables = buildJsonObject { put("slug", slug) }
         return graphqlCall<FetchMangaData>("fetchManga", Hashes.FETCH_MANGA, variables).manga
