@@ -1,0 +1,41 @@
+name: Build Senkuro Custom
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src/ru/senkurocustom/**'
+      - '.github/workflows/build-senkuro-custom.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Build Senkuro Custom
+        run: ./gradlew :src:ru:senkurocustom:assembleRelease
+
+      - name: Upload extension artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: senkuro-custom
+          path: |
+            src/ru/senkurocustom/build/outputs/apk/release/*.apk
+            src/ru/senkurocustom/build/outputs/jar/release/*.jar
+          if-no-files-found: error
