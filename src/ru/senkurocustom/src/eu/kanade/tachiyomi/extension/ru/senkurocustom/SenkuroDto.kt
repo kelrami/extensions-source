@@ -131,11 +131,16 @@ data class SearchData(
 )
 
 @Serializable
-data class TachiSearchMangaDto(
-    val id: String,
+data class SearchMangaDto(
+    val id: String = "",
     val slug: String,
-    val originalName: I18nTitle? = null,
+    val originalName: String = "",
     val titles: List<I18nTitle> = emptyList(),
+    val mangaType: String? = null,
+    val mangaStatus: String? = null,
+    val mangaRating: String? = null,
+    val translitionStatus: String? = null,
+    val score: Double? = null,
     val cover: ImageDto? = null,
 )
 
@@ -230,7 +235,7 @@ data class ChapterPageDto(
     val image: ImageDto? = null,
 )
 
-// ── Fallback: mangaTachiyomi* DTOs & queries ─────────────────────────────────
+// ── Fallback & full search: mangaTachiyomi* DTOs & queries ───────────────────
 
 @Serializable
 data class TachiSearchResponseDto(
@@ -246,6 +251,9 @@ data class TachiSearchesDto(
 data class TachiSearchMangaDto(
     val id: String,
     val slug: String,
+    val originalName: I18nTitle? = null,
+    val titles: List<I18nTitle> = emptyList(),
+    val cover: ImageDto? = null,
 )
 
 @Serializable
