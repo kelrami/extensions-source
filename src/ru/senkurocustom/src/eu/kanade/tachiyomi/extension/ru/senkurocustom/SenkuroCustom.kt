@@ -1,5 +1,9 @@
 package eu.kanade.tachiyomi.extension.ru.senkurocustom
 
+import androidx.preference.ListPreference
+import androidx.preference.PreferenceScreen
+import androidx.preference.SwitchPreferenceCompat
+import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
 import keiyoushi.annotation.Source
@@ -12,6 +16,7 @@ import keiyoushi.source.model.Page
 import keiyoushi.source.model.SChapter
 import keiyoushi.source.model.SManga
 import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.graphQLBody
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.parseGraphQLAs
@@ -40,30 +45,103 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 @Source
-abstract class SenkuroCustom : KeiSource() {
+abstract class SenkuroCustom :
+    KeiSource(),
+    ConfigurableSource {
+
+    private val preferences by getPreferencesLazy()
 
     private enum class Backend(
-        val siteUrl: String,
-        val apiUrl: String,
+        val domainName: String,
         val appId: String,
     ) {
         SENKURO(
-            siteUrl = "https://senkuro.com",
-            apiUrl = "https://api.senkuro.com/graphql",
+            domainName = "senkuro",
             appId = "4026531840100",
         ),
         SENKOGNITO(
-            siteUrl = "https://senkognito.com",
-            apiUrl = "https://api.senkognito.com/graphql",
+            domainName = "senkognito",
             appId = "5033164800100",
         ),
+        ;
+
+        fun siteUrl(tld: String): String = "https://$domainName.$tld"
+        fun apiUrl(tld: String): String = "https://api.$domainName.$tld/graphql"
+    }
+
+    private val domainTld: String
+        get() = preferences.getString(PREF_DOMAIN, DOMAIN_COM) ?: DOMAIN_COM
+
+    private val defaultMode: String
+        get() = preferences.getString(PREF_DEFAULT_MODE, MODE_SENKURO) ?: MODE_SENKURO
+
+    private val includeSenkognitoInSearch: Boolean
+        get() = preferences.getBoolean(PREF_SEARCH_INCLUDE_SKG, false)
+
+    private val pageQuality: String
+        get() = preferences.getString(PREF_PAGE_QUALITY, PAGE_ORIGINAL) ?: PAGE_ORIGINAL
+
+    private val coverQuality: String
+        get() = preferences.getString(PREF_COVER_QUALITY, COVER_ORIGINAL) ?: COVER_ORIGINAL
+
+    private fun defaultModeBackends(): List<Backend> = when (defaultMode) {
+        MODE_ALL -> listOf(Backend.SENKURO, Backend.SENKOGNITO)
+        MODE_SENKOGNITO -> listOf(Backend.SENKOGNITO)
+        else -> listOf(Backend.SENKURO)
     }
 
     override val supportsFilterFetching = true
 
     override fun OkHttpClient.Builder.configureClient() = rateLimit(3)
 
-    // Хэши Persisted Queries (одинаковые для senkuro.com и senkognito.com)
+    // ── Settings Screen ──────────────────────────────────────────────────────
+
+    override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        ListPreference(screen.context).apply {
+            key = PREF_DEFAULT_MODE
+            title = "Режим по умолчанию"
+            entries = arrayOf("Только Senkuro", "Все (Senkuro + Senkognito)", "Только Senkognito (18+)")
+            entryValues = arrayOf(MODE_SENKURO, MODE_ALL, MODE_SENKOGNITO)
+            summary = "%s"
+            setDefaultValue(MODE_SENKURO)
+        }.let(screen::addPreference)
+
+        SwitchPreferenceCompat(screen.context).apply {
+            key = PREF_SEARCH_INCLUDE_SKG
+            title = "Включать Senkognito в текстовый поиск"
+            summary = "Если фильтр «Сайт» оставлен по умолчанию, поиск по тексту всё равно будет искать и на Senkognito (18+)"
+            setDefaultValue(false)
+        }.let(screen::addPreference)
+
+        ListPreference(screen.context).apply {
+            key = PREF_PAGE_QUALITY
+            title = "Качество страниц"
+            entries = arrayOf("Оригинал (JPEG, mirai.senkuro.org)", "Сжатые (WebP, shiro.senkuro.org)")
+            entryValues = arrayOf(PAGE_ORIGINAL, PAGE_COMPRESS)
+            summary = "%s"
+            setDefaultValue(PAGE_ORIGINAL)
+        }.let(screen::addPreference)
+
+        ListPreference(screen.context).apply {
+            key = PREF_COVER_QUALITY
+            title = "Качество обложек"
+            entries = arrayOf("Оригинал (700×1000)", "Среднее (483×690)", "Превью (175×250)")
+            entryValues = arrayOf(COVER_ORIGINAL, COVER_MAIN, COVER_PREVIEW)
+            summary = "%s"
+            setDefaultValue(COVER_ORIGINAL)
+        }.let(screen::addPreference)
+
+        ListPreference(screen.context).apply {
+            key = PREF_DOMAIN
+            title = "Домен (зеркало)"
+            entries = arrayOf(".com (senkuro.com / senkognito.com)", ".me (senkuro.me / senkognito.me)")
+            entryValues = arrayOf(DOMAIN_COM, DOMAIN_ME)
+            summary = "%s"
+            setDefaultValue(DOMAIN_COM)
+        }.let(screen::addPreference)
+    }
+
+    // Хэши Persisted Queries (одинаковые для senkuro и senkognito)
     private object Hashes {
         const val FETCH_MANGAS = "125525d81baea4e40cb92b0824444673215ca2c248b054b5f89668bfd0452898"
         const val FETCH_MANGA = "c075450ba28ec5a5696cc79f409d9f354083ca6d202873506f3cd6469f71200b"
@@ -75,7 +153,7 @@ abstract class SenkuroCustom : KeiSource() {
 
     private val dateFormat = DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneOffset.UTC)
 
-    // Кэш курсоров для пагинации каталога (backend|key -> (page -> cursor))
+    // Кэш курсоров для пагинации каталога (tld|backend|key -> (page -> cursor))
     private val cursorCache = ConcurrentHashMap<String, ConcurrentHashMap<Int, String?>>()
 
     // Кэш backend|slug -> mangaId для быстрого fallback
@@ -83,9 +161,9 @@ abstract class SenkuroCustom : KeiSource() {
 
     // Обычные браузерные заголовки (для Senkuro БЕЗ App-Id, чтобы не было задержки глав;
     // для Senkognito добавляем App-Id, чтобы веб-API отдавал 18+ / EXPLICIT тайтлы)
-    private fun webHeaders(backend: Backend): Headers = headers.newBuilder()
-        .set("Origin", backend.siteUrl)
-        .set("Referer", "${backend.siteUrl}/")
+    private fun webHeaders(backend: Backend, tld: String): Headers = headers.newBuilder()
+        .set("Origin", backend.siteUrl(tld))
+        .set("Referer", "${backend.siteUrl(tld)}/")
         .apply {
             if (backend == Backend.SENKOGNITO) {
                 set("App-Id", backend.appId)
@@ -109,6 +187,7 @@ abstract class SenkuroCustom : KeiSource() {
         sha256Hash: String,
         variables: JsonObject? = null,
     ): T {
+        val tld = domainTld
         val body = GraphQLRequest(
             operationName = operationName,
             variables = variables,
@@ -116,7 +195,7 @@ abstract class SenkuroCustom : KeiSource() {
                 persistedQuery = PersistedQuery(sha256Hash = sha256Hash, version = 1),
             ),
         )
-        val response = client.post(backend.apiUrl, webHeaders(backend), Fetch.XHR, body.toJsonRequestBody())
+        val response = client.post(backend.apiUrl(tld), webHeaders(backend, tld), Fetch.XHR, body.toJsonRequestBody())
         val parsed = response.parseAs<GraphQLResponse<T>>()
         if (!parsed.errors.isNullOrEmpty()) {
             throw IllegalStateException(
@@ -127,7 +206,7 @@ abstract class SenkuroCustom : KeiSource() {
     }
 
     private suspend fun tachiGraphQL(backend: Backend, body: RequestBody): Response =
-        client.post(backend.apiUrl, tachiHeaders(backend), Fetch.XHR, body)
+        client.post(backend.apiUrl(domainTld), tachiHeaders(backend), Fetch.XHR, body)
 
     private suspend fun <T> safeCall(block: suspend () -> T): Pair<T?, Throwable?> = try {
         block() to null
@@ -137,7 +216,18 @@ abstract class SenkuroCustom : KeiSource() {
         null to e
     }
 
-    // ── URL Helpers ──────────────────────────────────────────────────────────
+    // ── Image & URL Helpers ──────────────────────────────────────────────────
+
+    private fun ImageDto?.pickCover(): String? = when (coverQuality) {
+        COVER_MAIN -> this?.main?.url ?: this?.original?.url ?: this?.preview?.url
+        COVER_PREVIEW -> this?.preview?.url ?: this?.main?.url ?: this?.original?.url
+        else -> this?.original?.url ?: this?.main?.url ?: this?.preview?.url
+    }
+
+    private fun ImageDto?.pickPage(): String? = when (pageQuality) {
+        PAGE_COMPRESS -> this?.compress?.url ?: this?.original?.url
+        else -> this?.original?.url ?: this?.compress?.url
+    }
 
     private fun encodeMangaUrl(backend: Backend, slug: String): String = when (backend) {
         Backend.SENKURO -> slug
@@ -173,7 +263,7 @@ abstract class SenkuroCustom : KeiSource() {
 
     override suspend fun getPopularMangaList(page: Int): MangasPage =
         fetchCatalogMulti(
-            backends = listOf(Backend.SENKURO, Backend.SENKOGNITO),
+            backends = defaultModeBackends(),
             page = page,
             orderField = "POPULARITY_SCORE",
             orderDirection = "DESC",
@@ -181,14 +271,14 @@ abstract class SenkuroCustom : KeiSource() {
 
     override suspend fun getLatestMangaList(page: Int): MangasPage =
         fetchCatalogMulti(
-            backends = listOf(Backend.SENKURO, Backend.SENKOGNITO),
+            backends = defaultModeBackends(),
             page = page,
             orderField = "LAST_CHAPTER_AT",
             orderDirection = "DESC",
         )
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
-        var backends = listOf(Backend.SENKURO, Backend.SENKOGNITO)
+        var explicitBackends: List<Backend>? = null
         var orderField = "POPULARITY_SCORE"
         var orderDirection = "DESC"
         val includeTypes = mutableListOf<String>()
@@ -221,7 +311,7 @@ abstract class SenkuroCustom : KeiSource() {
 
         filters.forEach { filter ->
             when (filter) {
-                is BackendFilter -> backends = filter.selectedBackends()
+                is BackendFilter -> explicitBackends = filter.selectedBackendsOrNull()
                 is SortFilter -> {
                     orderField = filter.selectedField()
                     orderDirection = if (filter.state?.ascending == true) "ASC" else "DESC"
@@ -239,8 +329,13 @@ abstract class SenkuroCustom : KeiSource() {
         val cleanQuery = query.trim().takeIf { it.isNotEmpty() }
 
         if (cleanQuery != null) {
+            val searchBackends = explicitBackends ?: if (includeSenkognitoInSearch) {
+                listOf(Backend.SENKURO, Backend.SENKOGNITO)
+            } else {
+                defaultModeBackends()
+            }
             return fetchBySearchQueryMulti(
-                backends = backends,
+                backends = searchBackends,
                 query = cleanQuery,
                 types = includeTypes to excludeTypes,
                 statuses = includeStatus to excludeStatus,
@@ -250,7 +345,7 @@ abstract class SenkuroCustom : KeiSource() {
         }
 
         return fetchCatalogMulti(
-            backends = backends,
+            backends = explicitBackends ?: defaultModeBackends(),
             page = page,
             orderField = orderField,
             orderDirection = orderDirection,
@@ -318,7 +413,7 @@ abstract class SenkuroCustom : KeiSource() {
                 SManga.create().apply {
                     url = encodeMangaUrl(backend, node.slug)
                     title = node.titles.pickPreferred(node.originalName)
-                    thumbnailUrl = node.cover?.original?.url ?: node.cover?.main?.url ?: node.cover?.preview?.url
+                    thumbnailUrl = node.cover.pickCover()
                 }
             }
 
@@ -386,7 +481,7 @@ abstract class SenkuroCustom : KeiSource() {
         ratings: Pair<List<String>, List<String>>,
         labels: Pair<List<String>, List<String>>,
     ): MangasPage {
-        val cacheKey = listOf(backend.name, orderField, orderDirection, types, formats, statuses, translationStatuses, ratings, labels).joinToString("|")
+        val cacheKey = listOf(domainTld, backend.name, orderField, orderDirection, types, formats, statuses, translationStatuses, ratings, labels).joinToString("|")
         val pageMap = cursorCache.getOrPut(cacheKey) { ConcurrentHashMap() }
         if (page == 1) {
             pageMap.clear()
@@ -428,7 +523,7 @@ abstract class SenkuroCustom : KeiSource() {
             SManga.create().apply {
                 url = encodeMangaUrl(backend, node.slug)
                 title = node.titles.pickPreferred(node.originalName?.content)
-                thumbnailUrl = node.cover?.original?.url ?: node.cover?.main?.url ?: node.cover?.preview?.url
+                thumbnailUrl = node.cover.pickCover()
             }
         }
         return MangasPage(mangas, connection.pageInfo.hasNextPage)
@@ -463,7 +558,7 @@ abstract class SenkuroCustom : KeiSource() {
 
     override fun getMangaUrl(manga: SManga): String {
         val (backend, slug) = decodeMangaUrl(manga.url)
-        return "${backend.siteUrl}/manga/$slug"
+        return "${backend.siteUrl(domainTld)}/manga/$slug"
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
@@ -615,32 +710,27 @@ abstract class SenkuroCustom : KeiSource() {
         }
     }
 
-    private fun MangaDetailDto.toSManga(backend: Backend): SManga = SManga.create().apply {
-        url = encodeMangaUrl(backend, slug)
-        title = titles.pickPreferred(originalName?.content)
-        thumbnailUrl = cover?.original?.url ?: cover?.main?.url ?: cover?.preview?.url
-        author = mainStaff
-            .filter { staff -> staff.roles.any { it == "STORY" || it == "STORY_AND_ART" || it == "ORIGINAL_CREATOR" } }
-            .joinToString { it.person.name }
-            .ifBlank { null }
-        artist = mainStaff
-            .filter { staff -> staff.roles.any { it == "ART" || it == "STORY_AND_ART" } }
-            .joinToString { it.person.name }
-            .ifBlank { null }
-        description = localizations
-            .firstOrNull { it.lang.equals("RU", ignoreCase = true) }
-            ?.description
-            ?.let(::extractTiptapText)
-            ?.ifBlank { null }
-            ?: localizations.firstOrNull()?.description?.let(::extractTiptapText)
-        status = parseStatus(this@toSManga.status)
-        genres = buildGenres(type, this@toSManga.rating, formats, labels)
+    private fun formatAlternativeNames(
+        originalName: I18nTitle?,
+        alternativeNames: List<I18nTitle>,
+        mainTitle: String,
+    ): String {
+        val list = buildList {
+            originalName?.content?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+            alternativeNames.forEach { t ->
+                t.content.trim().takeIf { it.isNotEmpty() }?.let(::add)
+            }
+        }
+            .distinct()
+            .filterNot { it.equals(mainTitle, ignoreCase = true) }
+        return list.joinToString(" / ")
     }
 
-    private fun TachiMangaDto.toSManga(backend: Backend): SManga = SManga.create().apply {
+    private fun MangaDetailDto.toSManga(backend: Backend): SManga = SManga.create().apply {
+        val mainTitle = titles.pickPreferred(originalName?.content)
         url = encodeMangaUrl(backend, slug)
-        title = titles.pickPreferred(originalName?.content)
-        thumbnailUrl = cover?.original?.url
+        title = mainTitle
+        thumbnailUrl = cover.pickCover()
         author = mainStaff
             .filter { staff -> staff.roles.any { it == "STORY" || it == "STORY_AND_ART" || it == "ORIGINAL_CREATOR" } }
             .joinToString { it.person.name }
@@ -650,13 +740,44 @@ abstract class SenkuroCustom : KeiSource() {
             .joinToString { it.person.name }
             .ifBlank { null }
         description = buildString {
-            val altNames = alternativeNames.joinToString(" / ") { it.content }
+            val altNames = formatAlternativeNames(originalName, alternativeNames, mainTitle)
+            if (altNames.isNotEmpty()) {
+                append("Альтернативные названия:\n", altNames, "\n\n")
+            }
+            val desc = localizations
+                .firstOrNull { it.lang.equals("RU", ignoreCase = true) }
+                ?.description
+                ?.let(::extractTiptapText)
+                ?.ifBlank { null }
+                ?: localizations.firstOrNull()?.description?.let(::extractTiptapText)
+            append(desc.orEmpty())
+        }.trim().ifBlank { null }
+        status = parseStatus(this@toSManga.status)
+        genres = buildGenres(type, this@toSManga.rating, formats, labels)
+    }
+
+    private fun TachiMangaDto.toSManga(backend: Backend): SManga = SManga.create().apply {
+        val mainTitle = titles.pickPreferred(originalName?.content)
+        url = encodeMangaUrl(backend, slug)
+        title = mainTitle
+        thumbnailUrl = cover.pickCover()
+        author = mainStaff
+            .filter { staff -> staff.roles.any { it == "STORY" || it == "STORY_AND_ART" || it == "ORIGINAL_CREATOR" } }
+            .joinToString { it.person.name }
+            .ifBlank { null }
+        artist = mainStaff
+            .filter { staff -> staff.roles.any { it == "ART" || it == "STORY_AND_ART" } }
+            .joinToString { it.person.name }
+            .ifBlank { null }
+        description = buildString {
+            val altNames = formatAlternativeNames(originalName, alternativeNames, mainTitle)
             if (altNames.isNotEmpty()) {
                 append("Альтернативные названия:\n", altNames, "\n\n")
             }
             val desc = localizations.firstOrNull { it.lang.equals("RU", ignoreCase = true) }?.description
                 ?: localizations.firstOrNull()?.description
             append(desc.orEmpty())
+            append("\n\n—\nИсточник: запасной API (возможна задержка глав)")
         }.trim().ifBlank { null }
         status = parseStatus(this@toSManga.status)
         genres = buildGenres(type, this@toSManga.rating, formats, labels)
@@ -786,8 +907,7 @@ abstract class SenkuroCustom : KeiSource() {
         return pages
             .sortedBy { it.number }
             .mapIndexed { index, page ->
-                val imgUrl = page.image?.original?.url
-                    ?: page.image?.compress?.url
+                val imgUrl = page.image.pickPage()
                     ?: throw IllegalStateException("Missing image URL on page ${page.number}")
                 Page(index, imageUrl = imgUrl)
             }
@@ -867,12 +987,13 @@ abstract class SenkuroCustom : KeiSource() {
 
     private class BackendFilter : Filter.Select<String>(
         "Сайт",
-        arrayOf("Все (Senkuro + Senkognito)", "Только Senkuro", "Только Senkognito (18+)"),
+        arrayOf("По умолчанию (из настроек)", "Только Senkuro", "Все (Senkuro + Senkognito)", "Только Senkognito (18+)"),
     ) {
-        fun selectedBackends(): List<Backend> = when (state) {
+        fun selectedBackendsOrNull(): List<Backend>? = when (state) {
             1 -> listOf(Backend.SENKURO)
-            2 -> listOf(Backend.SENKOGNITO)
-            else -> listOf(Backend.SENKURO, Backend.SENKOGNITO)
+            2 -> listOf(Backend.SENKURO, Backend.SENKOGNITO)
+            3 -> listOf(Backend.SENKOGNITO)
+            else -> null
         }
     }
 
@@ -952,10 +1073,31 @@ abstract class SenkuroCustom : KeiSource() {
         private const val SKG_PREFIX = "skg::"
         private const val TACHI_SENKURO_PREFIX = "tachi::"
         private const val TACHI_SKG_PREFIX = "tachiskg::"
+
         private const val ROOT_THEMES = "TEFCRUw6NQ"
         private const val ROOT_SETTING = "TEFCRUw6NA"
         private const val ROOT_ELEMENTS = "TEFCRUw6Ng"
         private const val ROOT_TRAITS = "TEFCRUw6Mw"
         private const val ROOT_DEMOGRAPHY = "TEFCRUw6Nw"
+
+        private const val PREF_DEFAULT_MODE = "pref_default_mode"
+        private const val MODE_SENKURO = "senkuro"
+        private const val MODE_ALL = "all"
+        private const val MODE_SENKOGNITO = "senkognito"
+
+        private const val PREF_SEARCH_INCLUDE_SKG = "pref_search_include_skg"
+
+        private const val PREF_PAGE_QUALITY = "pref_page_quality"
+        private const val PAGE_ORIGINAL = "original"
+        private const val PAGE_COMPRESS = "compress"
+
+        private const val PREF_COVER_QUALITY = "pref_cover_quality"
+        private const val COVER_ORIGINAL = "original"
+        private const val COVER_MAIN = "main"
+        private const val COVER_PREVIEW = "preview"
+
+        private const val PREF_DOMAIN = "pref_domain"
+        private const val DOMAIN_COM = "com"
+        private const val DOMAIN_ME = "me"
     }
 }
