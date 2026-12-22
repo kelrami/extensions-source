@@ -3,8 +3,8 @@ package eu.kanade.tachiyomi.extension.ru.senkurocustom
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
 import keiyoushi.annotation.Source
-import keiyoushi.network.post
 import keiyoushi.network.Fetch
+import keiyoushi.network.post
 import keiyoushi.source.KeiSource
 import keiyoushi.source.model.MangasPage
 import keiyoushi.source.model.Page
@@ -13,12 +13,14 @@ import keiyoushi.source.model.SManga
 import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonRequestBody
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import okhttp3.Headers
 import okhttp3.HttpUrl
@@ -31,6 +33,8 @@ abstract class SenkuroCustom : KeiSource() {
 
     private val apiUrl: String
         get() = "https://api.${baseUrl.removePrefix("https://").removePrefix("http://").trimEnd('/')}/graphql"
+
+    override val supportsFilterFetching = true
 
     // Хэши Persisted Queries, снятые с senkuro.com
     private object Hashes {
@@ -90,6 +94,8 @@ abstract class SenkuroCustom : KeiSource() {
         val excludeTranslation = mutableListOf<String>()
         val includeRating = mutableListOf<String>()
         val excludeRating = mutableListOf<String>()
+        val includeLabels = mutableListOf<String>()
+        val excludeLabels = mutableListOf<String>()
 
         filters.forEach { filter ->
             when (filter) {
@@ -125,35 +131,91 @@ abstract class SenkuroCustom : KeiSource() {
                         else -> Unit
                     }
                 }
+                is LabelFilter -> filter.state.forEach {
+                    when (it.state) {
+                        Filter.TriState.STATE_INCLUDE -> includeLabels += it.value
+                        Filter.TriState.STATE_EXCLUDE -> excludeLabels += it.value
+                        else -> Unit
+                    }
+                }
                 else -> Unit
             }
         }
 
         val cleanQuery = query.trim().takeIf { it.isNotEmpty() }
 
+        if (cleanQuery != null) {
+            return fetchBySearchQuery(
+                query = cleanQuery,
+                types = includeTypes to excludeTypes,
+                statuses = includeStatus to excludeStatus,
+                translationStatuses = includeTranslation to excludeTranslation,
+                ratings = includeRating to excludeRating,
+            )
+        }
+
         return fetchCatalog(
             page = page,
             orderField = orderField,
             orderDirection = orderDirection,
-            search = cleanQuery,
             types = includeTypes to excludeTypes,
             statuses = includeStatus to excludeStatus,
             translationStatuses = includeTranslation to excludeTranslation,
             ratings = includeRating to excludeRating,
+            labels = includeLabels to excludeLabels,
         )
+    }
+
+    private suspend fun fetchBySearchQuery(
+        query: String,
+        types: Pair<List<String>, List<String>>,
+        statuses: Pair<List<String>, List<String>>,
+        translationStatuses: Pair<List<String>, List<String>>,
+        ratings: Pair<List<String>, List<String>>,
+    ): MangasPage {
+        val variables = buildJsonObject {
+            put("query", query)
+            put("type", "MANGA")
+        }
+        val data = graphqlCall<SearchData>("search", Hashes.SEARCH, variables)
+
+        val mangas = data.search.edges
+            .map { it.node }
+            .filter { node ->
+                matchesTriFilter(node.mangaType, types) &&
+                    matchesTriFilter(node.mangaStatus, statuses) &&
+                    matchesTriFilter(node.translitionStatus, translationStatuses) &&
+                    matchesTriFilter(node.mangaRating, ratings)
+            }
+            .map { node ->
+                SManga.create().apply {
+                    url = node.slug
+                    title = node.titles.pickPreferred(node.originalName)
+                    thumbnailUrl = node.cover?.original?.url ?: node.cover?.main?.url ?: node.cover?.preview?.url
+                }
+            }
+
+        return MangasPage(mangas, hasNextPage = false)
+    }
+
+    private fun matchesTriFilter(value: String?, filter: Pair<List<String>, List<String>>): Boolean {
+        val (include, exclude) = filter
+        if (include.isNotEmpty() && value !in include) return false
+        if (exclude.isNotEmpty() && value in exclude) return false
+        return true
     }
 
     private suspend fun fetchCatalog(
         page: Int,
         orderField: String,
         orderDirection: String,
-        search: String? = null,
         types: Pair<List<String>, List<String>> = emptyList<String>() to emptyList(),
         statuses: Pair<List<String>, List<String>> = emptyList<String>() to emptyList(),
         translationStatuses: Pair<List<String>, List<String>> = emptyList<String>() to emptyList(),
         ratings: Pair<List<String>, List<String>> = emptyList<String>() to emptyList(),
+        labels: Pair<List<String>, List<String>> = emptyList<String>() to emptyList(),
     ): MangasPage {
-        val cacheKey = listOf(orderField, orderDirection, search, types, statuses, translationStatuses, ratings).joinToString("|")
+        val cacheKey = listOf(orderField, orderDirection, types, statuses, translationStatuses, ratings, labels).joinToString("|")
         val pageMap = cursorCache.getOrPut(cacheKey) { mutableMapOf(1 to null) }
         if (page == 1) {
             pageMap.clear()
@@ -166,13 +228,13 @@ abstract class SenkuroCustom : KeiSource() {
             put("bookmarkCollections", filterBlock())
             put("chapters", JsonObject(emptyMap()))
             put("format", filterBlock())
-            put("label", filterBlock())
+            put("label", filterBlock(labels.first, labels.second))
             put("orderDirection", orderDirection)
             put("orderField", orderField)
             put("originCountry", filterBlock())
             put("rating", filterBlock(ratings.first, ratings.second))
             put("releasedOn", JsonObject(emptyMap()))
-            put("search", search?.let(::JsonPrimitive) ?: JsonNull)
+            put("search", JsonNull)
             put("source", filterBlock())
             put("status", filterBlock(statuses.first, statuses.second))
             // Опечатка "translitionStatus" — такая же в API сайта
@@ -232,6 +294,7 @@ abstract class SenkuroCustom : KeiSource() {
             chapters = updatedChapters,
         )
     }
+
     private suspend fun fetchMangaDetail(slug: String): MangaDetailDto? {
         val variables = buildJsonObject { put("slug", slug) }
         return graphqlCall<FetchMangaData>("fetchManga", Hashes.FETCH_MANGA, variables).manga
@@ -347,13 +410,46 @@ abstract class SenkuroCustom : KeiSource() {
 
     // ── Filters ──────────────────────────────────────────────────────────────
 
-    override fun getFilterList(data: JsonElement?): FilterList = FilterList(
-        SortFilter(),
-        TypeFilter(),
-        StatusFilter(),
-        TranslationStatusFilter(),
-        RatingFilter(),
-    )
+    override suspend fun fetchFilterData(): JsonElement {
+        val data = graphqlCall<FetchFiltersData>("fetchMangaFilters", Hashes.FETCH_FILTERS)
+        return buildJsonArray {
+            data.allLabels
+                .map { label -> label.slug to label.titles.pickPreferred(label.slug) }
+                .filter { (slug, name) -> slug.isNotBlank() && name.isNotBlank() }
+                .distinctBy { it.first }
+                .sortedBy { it.second.lowercase() }
+                .forEach { (slug, name) ->
+                    add(
+                        buildJsonObject {
+                            put("slug", slug)
+                            put("name", name)
+                        },
+                    )
+                }
+        }
+    }
+
+    override fun getFilterList(data: JsonElement?): FilterList {
+        val labels = (data as? JsonArray)?.mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            val slug = (obj["slug"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+            val name = (obj["name"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+            TriOption(name, slug)
+        }.orEmpty()
+
+        return FilterList(
+            buildList {
+                add(SortFilter())
+                add(TypeFilter())
+                add(StatusFilter())
+                add(TranslationStatusFilter())
+                add(RatingFilter())
+                if (labels.isNotEmpty()) {
+                    add(LabelFilter(labels))
+                }
+            },
+        )
+    }
 
     private class SortFilter : Filter.Sort(
         "Сортировка",
@@ -406,5 +502,10 @@ abstract class SenkuroCustom : KeiSource() {
             TriOption("16+", "QUESTIONABLE"),
             TriOption("18+", "EXPLICIT"),
         ),
+    )
+
+    private class LabelFilter(options: List<TriOption>) : Filter.Group<TriOption>(
+        "Жанры и теги",
+        options,
     )
 }
