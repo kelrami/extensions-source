@@ -423,7 +423,7 @@ abstract class SenkuroCustom : KeiSource() {
             ?.ifBlank { null }
             ?: localizations.firstOrNull()?.description?.let(::extractTiptapText)
         status = parseStatus(this@toSManga.status)
-        genres = buildGenres(type, rating, formats, labels)
+        genres = buildGenres(type, this@toSManga.rating, formats, labels)
     }
 
     private fun TachiMangaDto.toSManga(): SManga = SManga.create().apply {
@@ -448,7 +448,7 @@ abstract class SenkuroCustom : KeiSource() {
             append(desc.orEmpty())
         }.trim().ifBlank { null }
         status = parseStatus(this@toSManga.status)
-        genres = buildGenres(type, rating, formats, labels)
+        genres = buildGenres(type, this@toSManga.rating, formats, labels)
     }
 
     private fun parseStatus(raw: String?): SManga.Status = when (raw) {
