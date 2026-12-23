@@ -18,16 +18,13 @@ import keiyoushi.source.model.SManga
 import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.graphQLBody
-import keiyoushi.utils.parseAs
 import keiyoushi.utils.parseGraphQLAs
-import keiyoushi.utils.toJsonRequestBody
 import keiyoushi.utils.tryParseZonedDateTime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -141,16 +138,6 @@ abstract class SenkuroCustom :
         }.let(screen::addPreference)
     }
 
-    // Хэши Persisted Queries (одинаковые для senkuro и senkognito)
-    private object Hashes {
-        const val FETCH_MANGAS = "125525d81baea4e40cb92b0824444673215ca2c248b054b5f89668bfd0452898"
-        const val FETCH_MANGA = "c075450ba28ec5a5696cc79f409d9f354083ca6d202873506f3cd6469f71200b"
-        const val FETCH_MANGA_CHAPTERS = "50a5b49edd0bd215f4ac45cbe6e3e6b4f20b8bcaf0e0c9fea39697dbe919906b"
-        const val FETCH_MANGA_CHAPTER = "8e166106650d3659d21e7aadc15e7e59e5def36f1793a9b15287c73a1e27aa50"
-        const val SEARCH = "43cdedb6f6d2c0bba04815c4e6822558c37f655976cb6bc722361f71905bf5fd"
-        const val FETCH_FILTERS = "1e4fb028e6a80b23b4f6840159e2b9cbfb8b19da4341ebc064d4e74bf8daa9a3"
-    }
-
     private val dateFormat = DateTimeFormatter.ISO_DATE_TIME.withZone(ZoneOffset.UTC)
 
     // Кэш курсоров для пагинации каталога (tld|backend|key -> (page -> cursor))
@@ -181,28 +168,9 @@ abstract class SenkuroCustom :
         .set("App-Version", "060626")
         .build()
 
-    private suspend inline fun <reified T> graphqlCall(
-        backend: Backend,
-        operationName: String,
-        sha256Hash: String,
-        variables: JsonObject? = null,
-    ): T {
+    private suspend fun webGraphQL(backend: Backend, body: RequestBody): Response {
         val tld = domainTld
-        val body = GraphQLRequest(
-            operationName = operationName,
-            variables = variables,
-            extensions = PersistedExtensions(
-                persistedQuery = PersistedQuery(sha256Hash = sha256Hash, version = 1),
-            ),
-        )
-        val response = client.post(backend.apiUrl(tld), webHeaders(backend, tld), Fetch.XHR, body.toJsonRequestBody())
-        val parsed = response.parseAs<GraphQLResponse<T>>()
-        if (!parsed.errors.isNullOrEmpty()) {
-            throw IllegalStateException(
-                "GraphQL error in $operationName (${backend.name}): ${parsed.errors.joinToString { it.message }}",
-            )
-        }
-        return parsed.data ?: throw IllegalStateException("Empty data in $operationName (${backend.name})")
+        return client.post(backend.apiUrl(tld), webHeaders(backend, tld), Fetch.XHR, body)
     }
 
     private suspend fun tachiGraphQL(backend: Backend, body: RequestBody): Response =
@@ -428,13 +396,13 @@ abstract class SenkuroCustom :
 
         val variables = TachiSearchVariables(
             query = query,
-            type = TachiExcludeInclude(types.first, types.second).takeIf { it.isNotEmpty() },
-            status = TachiExcludeInclude(statuses.first, statuses.second).takeIf { it.isNotEmpty() },
-            rating = TachiExcludeInclude(ratings.first, ratings.second).takeIf { it.isNotEmpty() },
-            format = TachiExcludeInclude(formats.first, formats.second).takeIf { it.isNotEmpty() },
-            translationStatus = TachiExcludeInclude(translationStatuses.first, translationStatuses.second).takeIf { it.isNotEmpty() },
-            label = TachiExcludeInclude(labels.first, labels.second).takeIf { it.isNotEmpty() },
-            orderBy = TachiOrderByDto(direction = orderDirection, field = tachiOrderField),
+            type = ExcludeIncludeDto(types.first, types.second).takeIf { it.isNotEmpty() },
+            status = ExcludeIncludeDto(statuses.first, statuses.second).takeIf { it.isNotEmpty() },
+            rating = ExcludeIncludeDto(ratings.first, ratings.second).takeIf { it.isNotEmpty() },
+            format = ExcludeIncludeDto(formats.first, formats.second).takeIf { it.isNotEmpty() },
+            translationStatus = ExcludeIncludeDto(translationStatuses.first, translationStatuses.second).takeIf { it.isNotEmpty() },
+            label = ExcludeIncludeDto(labels.first, labels.second).takeIf { it.isNotEmpty() },
+            orderBy = OrderByDto(direction = orderDirection, field = tachiOrderField),
             offset = offset,
         )
 
@@ -524,26 +492,28 @@ abstract class SenkuroCustom :
             return MangasPage(emptyList(), hasNextPage = false)
         }
 
-        val variables = buildJsonObject {
-            put("after", afterCursor?.let(::JsonPrimitive) ?: JsonNull)
-            put("bookmarkCollections", filterBlock())
-            put("chapters", JsonObject(emptyMap()))
-            put("format", filterBlock(formats.first, formats.second))
-            put("label", filterBlock(labels.first, labels.second))
-            put("orderDirection", orderDirection)
-            put("orderField", orderField)
-            put("originCountry", filterBlock())
-            put("rating", filterBlock(ratings.first, ratings.second))
-            put("releasedOn", JsonObject(emptyMap()))
-            put("search", JsonNull)
-            put("source", filterBlock())
-            put("status", filterBlock(statuses.first, statuses.second))
-            // Опечатка "translitionStatus" — такая же в API сайта
-            put("translitionStatus", filterBlock(translationStatuses.first, translationStatuses.second))
-            put("type", filterBlock(types.first, types.second))
-        }
+        val variables = WebMangasVariables(
+            first = WEB_PAGE_SIZE,
+            after = afterCursor,
+            orderField = orderField,
+            orderDirection = orderDirection,
+            type = ExcludeIncludeDto(types.first, types.second).takeIf { it.isNotEmpty() },
+            format = ExcludeIncludeDto(formats.first, formats.second).takeIf { it.isNotEmpty() },
+            status = ExcludeIncludeDto(statuses.first, statuses.second).takeIf { it.isNotEmpty() },
+            rating = ExcludeIncludeDto(ratings.first, ratings.second).takeIf { it.isNotEmpty() },
+            label = ExcludeIncludeDto(labels.first, labels.second).takeIf { it.isNotEmpty() },
+            translitionStatus = ExcludeIncludeDto(translationStatuses.first, translationStatuses.second).takeIf { it.isNotEmpty() },
+        )
 
-        val data = graphqlCall<FetchMangasData>(backend, "fetchMangas", Hashes.FETCH_MANGAS, variables)
+        val data = webGraphQL(
+            backend,
+            graphQLBody(
+                operationName = "fetchMangas",
+                query = WEB_MANGAS_QUERY,
+                variables = variables,
+            ),
+        ).parseGraphQLAs<FetchMangasData>()
+
         val connection = data.mangas
         if (connection.pageInfo.hasNextPage && connection.pageInfo.endCursor != null) {
             pageMap[page + 1] = connection.pageInfo.endCursor
@@ -576,14 +546,6 @@ abstract class SenkuroCustom :
             }
         }
         return result
-    }
-
-    private fun filterBlock(
-        include: List<String> = emptyList(),
-        exclude: List<String> = emptyList(),
-    ): JsonObject = buildJsonObject {
-        put("include", buildJsonArray { include.forEach { add(JsonPrimitive(it)) } })
-        put("exclude", buildJsonArray { exclude.forEach { add(JsonPrimitive(it)) } })
     }
 
     // ── Details / Chapters (Web first + automatic cross-site & tachi fallback) ─
@@ -664,34 +626,20 @@ abstract class SenkuroCustom :
         throw lastError ?: IllegalStateException("Manga not found: $slug")
     }
 
-    private suspend fun fetchMangaDetail(backend: Backend, slug: String): MangaDetailDto? {
-        val variables = buildJsonObject { put("slug", slug) }
-        return graphqlCall<FetchMangaData>(backend, "fetchManga", Hashes.FETCH_MANGA, variables).manga
-    }
+    private suspend fun fetchMangaDetail(backend: Backend, slug: String): MangaDetailDto? = webGraphQL(
+        backend,
+        graphQLBody(
+            operationName = "fetchManga",
+            query = WEB_MANGA_QUERY,
+            variables = WebMangaVariables(slug = slug),
+        ),
+    ).parseGraphQLAs<FetchMangaData>().manga
 
     private suspend fun resolveMangaId(backend: Backend, slug: String): String? {
         val cacheKey = "${backend.name}|$slug"
         slugToIdCache[cacheKey]?.let { return it }
 
         val queryText = slug.replace('-', ' ').trim()
-
-        val (webSearch, _) = safeCall {
-            graphqlCall<SearchData>(
-                backend,
-                "search",
-                Hashes.SEARCH,
-                buildJsonObject {
-                    put("query", queryText)
-                    put("type", "MANGA")
-                },
-            )
-        }
-
-        webSearch?.search?.edges?.forEach { edge ->
-            val node = edge.node
-            if (node.id.isNotBlank()) slugToIdCache["${backend.name}|${node.slug}"] = node.id
-        }
-        slugToIdCache[cacheKey]?.let { return it }
 
         val (tachiSearch, _) = safeCall {
             tachiGraphQL(
@@ -856,21 +804,21 @@ abstract class SenkuroCustom :
         var cursor: String? = null
 
         do {
-            val variables = buildJsonObject {
-                put("after", cursor?.let(::JsonPrimitive) ?: JsonNull)
-                put("branchId", branch.id)
-                put("number", JsonNull)
-                put(
-                    "orderBy",
-                    buildJsonObject {
-                        put("direction", "DESC")
-                        put("field", "NUMBER")
-                    },
-                )
-            }
-            val data = graphqlCall<FetchChaptersData>(backend, "fetchMangaChapters", Hashes.FETCH_MANGA_CHAPTERS, variables)
-            val conn = data.mangaChapters
+            val variables = WebChaptersVariables(
+                branchId = branch.id,
+                after = cursor,
+                orderBy = OrderByDto(direction = "DESC", field = "NUMBER"),
+            )
+            val data = webGraphQL(
+                backend,
+                graphQLBody(
+                    operationName = "fetchMangaChapters",
+                    query = WEB_CHAPTERS_QUERY,
+                    variables = variables,
+                ),
+            ).parseGraphQLAs<FetchChaptersData>()
 
+            val conn = data.mangaChapters
             conn.edges.forEach { edge ->
                 val ch = edge.node
                 result += SChapter.create().apply {
@@ -929,11 +877,15 @@ abstract class SenkuroCustom :
     }
 
     private suspend fun fetchWebPages(backend: Backend, chapterSlug: String): List<Page> {
-        val variables = buildJsonObject {
-            put("cdnQuality", "auto")
-            put("slug", chapterSlug)
-        }
-        val data = graphqlCall<FetchChapterData>(backend, "fetchMangaChapter", Hashes.FETCH_MANGA_CHAPTER, variables)
+        val data = webGraphQL(
+            backend,
+            graphQLBody(
+                operationName = "fetchMangaChapter",
+                query = WEB_CHAPTER_QUERY,
+                variables = WebChapterVariables(slug = chapterSlug),
+            ),
+        ).parseGraphQLAs<FetchChapterData>()
+
         val pages = data.mangaChapter?.pages.orEmpty()
 
         return pages
@@ -950,7 +902,16 @@ abstract class SenkuroCustom :
     override suspend fun fetchFilterData(): JsonElement = coroutineScope {
         val deferred = Backend.entries.map { backend ->
             async {
-                safeCall { graphqlCall<FetchFiltersData>(backend, "fetchMangaFilters", Hashes.FETCH_FILTERS) }
+                safeCall {
+                    webGraphQL(
+                        backend,
+                        graphQLBody(
+                            operationName = "fetchMangaFilters",
+                            query = WEB_FILTERS_QUERY,
+                            variables = EmptyVariables,
+                        ),
+                    ).parseGraphQLAs<FetchFiltersData>()
+                }
             }
         }
         val allLabels = deferred.flatMap { it.await().first?.allLabels.orEmpty() }
@@ -1105,6 +1066,7 @@ abstract class SenkuroCustom :
         private const val SKG_PREFIX = "skg::"
         private const val TACHI_SENKURO_PREFIX = "tachi::"
         private const val TACHI_SKG_PREFIX = "tachiskg::"
+        private const val WEB_PAGE_SIZE = 20
         private const val TACHI_OFFSET_COUNT = 10
 
         private const val ROOT_THEMES = "TEFCRUw6NQ"
