@@ -7,36 +7,10 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
-// ── Web GraphQL wrapper (Persisted Queries) ──────────────────────────────────
+// ── Common GraphQL DTOs ──────────────────────────────────────────────────────
 
 @Serializable
-data class GraphQLRequest(
-    val operationName: String,
-    val variables: JsonObject? = null,
-    val extensions: PersistedExtensions,
-)
-
-@Serializable
-data class PersistedExtensions(
-    val persistedQuery: PersistedQuery,
-)
-
-@Serializable
-data class PersistedQuery(
-    val sha256Hash: String,
-    val version: Int,
-)
-
-@Serializable
-data class GraphQLResponse<T>(
-    val data: T? = null,
-    val errors: List<GraphQLError>? = null,
-)
-
-@Serializable
-data class GraphQLError(
-    val message: String,
-)
+object EmptyVariables
 
 @Serializable
 data class PageInfo(
@@ -54,8 +28,6 @@ data class Connection<T>(
     val edges: List<Edge<T>> = emptyList(),
     val pageInfo: PageInfo = PageInfo(),
 )
-
-// ── Common DTOs ──────────────────────────────────────────────────────────────
 
 @Serializable
 data class I18nTitle(
@@ -97,14 +69,26 @@ data class PersonDto(
     val name: String,
 )
 
-// ── fetchMangaFilters ────────────────────────────────────────────────────────
+@Serializable
+data class ExcludeIncludeDto(
+    val include: List<String> = emptyList(),
+    val exclude: List<String> = emptyList(),
+) {
+    fun isNotEmpty(): Boolean = include.isNotEmpty() || exclude.isNotEmpty()
+}
+
+@Serializable
+data class OrderByDto(
+    val direction: String,
+    val field: String,
+)
+
+// ── Web API DTOs (plain GraphQL, no hashes) ──────────────────────────────────
 
 @Serializable
 data class FetchFiltersData(
     val allLabels: List<LabelDto> = emptyList(),
 )
-
-// ── fetchMangas ──────────────────────────────────────────────────────────────
 
 @Serializable
 data class FetchMangasData(
@@ -122,29 +106,6 @@ data class MangaCardDto(
     val rating: String? = null,
     val cover: ImageDto? = null,
 )
-
-// ── search (originalName здесь строка!) ──────────────────────────────────────
-
-@Serializable
-data class SearchData(
-    val search: Connection<SearchMangaDto>,
-)
-
-@Serializable
-data class SearchMangaDto(
-    val id: String = "",
-    val slug: String,
-    val originalName: String = "",
-    val titles: List<I18nTitle> = emptyList(),
-    val mangaType: String? = null,
-    val mangaStatus: String? = null,
-    val mangaRating: String? = null,
-    val translitionStatus: String? = null,
-    val score: Double? = null,
-    val cover: ImageDto? = null,
-)
-
-// ── fetchManga ───────────────────────────────────────────────────────────────
 
 @Serializable
 data class FetchMangaData(
@@ -196,8 +157,6 @@ data class TeamDto(
     val name: String,
 )
 
-// ── fetchMangaChapters ───────────────────────────────────────────────────────
-
 @Serializable
 data class FetchChaptersData(
     val mangaChapters: Connection<ChapterDto>,
@@ -213,8 +172,6 @@ data class ChapterDto(
     val volume: String? = null,
     val createdAt: String? = null,
 )
-
-// ── fetchMangaChapter ────────────────────────────────────────────────────────
 
 @Serializable
 data class FetchChapterData(
@@ -234,6 +191,250 @@ data class ChapterPageDto(
     val number: Int = 0,
     val image: ImageDto? = null,
 )
+
+// ── Web API Variables ────────────────────────────────────────────────────────
+
+@Serializable
+data class WebMangasVariables(
+    val first: Int,
+    val after: String? = null,
+    val orderField: String,
+    val orderDirection: String,
+    val type: ExcludeIncludeDto? = null,
+    val format: ExcludeIncludeDto? = null,
+    val status: ExcludeIncludeDto? = null,
+    val rating: ExcludeIncludeDto? = null,
+    val label: ExcludeIncludeDto? = null,
+    val translitionStatus: ExcludeIncludeDto? = null,
+)
+
+@Serializable
+data class WebMangaVariables(
+    val slug: String,
+)
+
+@Serializable
+data class WebChaptersVariables(
+    val branchId: String,
+    val after: String? = null,
+    val orderBy: OrderByDto,
+)
+
+@Serializable
+data class WebChapterVariables(
+    val slug: String,
+)
+
+// ── Web API Queries ──────────────────────────────────────────────────────────
+
+val WEB_FILTERS_QUERY = $$"""
+query fetchMangaFilters {
+  allLabels {
+    id
+    rootId
+    slug
+    titles {
+      lang
+      content
+    }
+  }
+}
+"""
+
+val WEB_MANGAS_QUERY = $$"""
+query fetchMangas(
+  $first: Int!,
+  $after: String,
+  $orderField: MangaOrderField!,
+  $orderDirection: OrderDirection!,
+  $type: MangaTypeFilter,
+  $format: MangaFormatFilter,
+  $status: MangaStatusFilter,
+  $rating: MangaRatingFilter,
+  $label: MangaLabelFilter,
+  $translitionStatus: MangaTranslitionStatusFilter
+) {
+  mangas(
+    first: $first,
+    after: $after,
+    orderBy: { field: $orderField, direction: $orderDirection },
+    type: $type,
+    format: $format,
+    status: $status,
+    rating: $rating,
+    label: $label,
+    translitionStatus: $translitionStatus
+  ) {
+    edges {
+      node {
+        id
+        slug
+        originalName {
+          lang
+          content
+        }
+        titles {
+          lang
+          content
+        }
+        status
+        type
+        rating
+        cover {
+          original {
+            url
+          }
+          preview {
+            url
+          }
+        }
+      }
+    }
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+  }
+}
+"""
+
+val WEB_MANGA_QUERY = $$"""
+query fetchManga($slug: String!) {
+  manga(slug: $slug) {
+    id
+    slug
+    originalName {
+      lang
+      content
+    }
+    titles {
+      lang
+      content
+    }
+    alternativeNames {
+      lang
+      content
+    }
+    localizations {
+      lang
+      description {
+        ... on TiptapNodeText {
+          type
+          text
+        }
+        ... on TiptapNodeNestedBlock {
+          type
+          content {
+            ... on TiptapNodeText {
+              type
+              text
+            }
+          }
+        }
+      }
+    }
+    type
+    status
+    rating
+    formats
+    labels {
+      id
+      slug
+      titles {
+        lang
+        content
+      }
+    }
+    branches {
+      id
+      lang
+      chapters
+      primaryBranch
+      primaryTeamActivities {
+        team {
+          id
+          name
+        }
+      }
+      teamActivities {
+        team {
+          id
+          name
+        }
+      }
+    }
+    mainStaff {
+      roles
+      person {
+        name
+      }
+    }
+    cover {
+      original {
+        url
+      }
+      main {
+        url
+      }
+      preview {
+        url
+      }
+    }
+  }
+}
+"""
+
+val WEB_CHAPTERS_QUERY = $$"""
+query fetchMangaChapters(
+  $branchId: ID!,
+  $after: String,
+  $orderBy: MangaChapterOrder!
+) {
+  mangaChapters(
+    first: 100,
+    branchId: $branchId,
+    after: $after,
+    orderBy: $orderBy
+  ) {
+    edges {
+      node {
+        id
+        slug
+        teamIds
+        name
+        number
+        volume
+        createdAt
+      }
+    }
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+  }
+}
+"""
+
+val WEB_CHAPTER_QUERY = $$"""
+query fetchMangaChapter($slug: String!) {
+  mangaChapter(slug: $slug) {
+    id
+    slug
+    pages {
+      id
+      number
+      image {
+        original {
+          url
+        }
+        compress {
+          url
+        }
+      }
+    }
+  }
+}
+"""
 
 // ── Fallback & full search: mangaTachiyomi* DTOs & queries ───────────────────
 
@@ -330,29 +531,15 @@ data class TachiChapterPageDto(
 )
 
 @Serializable
-data class TachiExcludeInclude(
-    val include: List<String> = emptyList(),
-    val exclude: List<String> = emptyList(),
-) {
-    fun isNotEmpty(): Boolean = include.isNotEmpty() || exclude.isNotEmpty()
-}
-
-@Serializable
-data class TachiOrderByDto(
-    val direction: String,
-    val field: String,
-)
-
-@Serializable
 data class TachiSearchVariables(
     val query: String? = null,
-    val type: TachiExcludeInclude? = null,
-    val status: TachiExcludeInclude? = null,
-    val rating: TachiExcludeInclude? = null,
-    val format: TachiExcludeInclude? = null,
-    val translationStatus: TachiExcludeInclude? = null,
-    val label: TachiExcludeInclude? = null,
-    val orderBy: TachiOrderByDto? = null,
+    val type: ExcludeIncludeDto? = null,
+    val status: ExcludeIncludeDto? = null,
+    val rating: ExcludeIncludeDto? = null,
+    val format: ExcludeIncludeDto? = null,
+    val translationStatus: ExcludeIncludeDto? = null,
+    val label: ExcludeIncludeDto? = null,
+    val orderBy: OrderByDto? = null,
     val offset: Int? = 0,
 )
 
