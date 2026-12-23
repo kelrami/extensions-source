@@ -284,7 +284,10 @@ query fetchMangas(
           original {
             url
           }
-          preview {
+          main: resize(width: 483, height: 690) {
+            url
+          }
+          preview: resize(width: 180, height: 270, format: WEBP) {
             url
           }
         }
@@ -373,10 +376,10 @@ query fetchManga($slug: String!) {
       original {
         url
       }
-      main {
+      main: resize(width: 483, height: 690) {
         url
       }
-      preview {
+      preview: resize(width: 180, height: 270, format: WEBP) {
         url
       }
     }
@@ -427,7 +430,7 @@ query fetchMangaChapter($slug: String!) {
         original {
           url
         }
-        compress {
+        compress: resize(width: 700, quality: 75, format: WEBP) {
           url
         }
       }
