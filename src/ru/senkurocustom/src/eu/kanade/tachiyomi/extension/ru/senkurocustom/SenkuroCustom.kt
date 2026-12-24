@@ -690,6 +690,13 @@ abstract class SenkuroCustom :
         }
     }
 
+    private fun formatCount(count: Int): String =
+        count.toString()
+            .reversed()
+            .chunked(3)
+            .joinToString(" ")
+            .reversed()
+    
     private fun formatAlternativeNames(
         originalName: I18nTitle?,
         alternativeNames: List<I18nTitle>,
@@ -720,6 +727,25 @@ abstract class SenkuroCustom :
             .joinToString { it.person.name }
             .ifBlank { null }
         description = buildString {
+            val metaParts = buildList {
+                val s = this@toSManga.score
+                if (s != null && s > 0.0) {
+                    val scoreStr = String.format(Locale.US, "%.2f", s)
+                    val votes = scoreDistributions.sumOf { it.count }
+                    if (votes > 0) {
+                        add("★ $scoreStr (${formatCount(votes)} оц.)")
+                    } else {
+                        add("★ $scoreStr")
+                    }
+                }
+                val year = releasedOn?.take(4)?.takeIf { it.length == 4 && it.all(Char::isDigit) }
+                if (year != null) {
+                    add("$year г.")
+                }
+            }
+            if (metaParts.isNotEmpty()) {
+                append(metaParts.joinToString(" • "), "\n\n")
+            }
             val altNames = formatAlternativeNames(originalName, alternativeNames, mainTitle)
             if (altNames.isNotEmpty()) {
                 append("Альтернативные названия:\n", altNames, "\n\n")
