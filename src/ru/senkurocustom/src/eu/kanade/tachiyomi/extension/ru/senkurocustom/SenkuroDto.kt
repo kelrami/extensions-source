@@ -123,11 +123,19 @@ data class MangaDetailDto(
     val type: String? = null,
     val status: String? = null,
     val rating: String? = null,
+    val score: Double? = null,
+    val releasedOn: String? = null,
+    val scoreDistributions: List<ScoreDistributionDto> = emptyList(),
     val formats: List<String> = emptyList(),
     val labels: List<LabelDto> = emptyList(),
     val branches: List<BranchDto> = emptyList(),
     val mainStaff: List<MainStaffDto> = emptyList(),
     val cover: ImageDto? = null,
+)
+
+@Serializable
+data class ScoreDistributionDto(
+    val count: Int = 0,
 )
 
 @Serializable
@@ -339,6 +347,11 @@ query fetchManga($slug: String!) {
     type
     status
     rating
+    score
+    releasedOn
+    scoreDistributions {
+      count
+    }
     formats
     labels {
       id
