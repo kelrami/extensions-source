@@ -143,8 +143,64 @@ abstract class SenkuroCustom :
     // Кэш курсоров для пагинации каталога (tld|backend|key -> (page -> cursor))
     private val cursorCache = ConcurrentHashMap<String, ConcurrentHashMap<Int, String?>>()
 
-    // Кэш backend|slug -> mangaId для быстрого fallback
+    // Оперативный кэш backend|slug -> mangaId для быстрого fallback
     private val slugToIdCache = ConcurrentHashMap<String, String>()
+
+    // Оперативный кэш teamId -> teamName (дублируется в SharedPreferences)
+    private val teamNameCache = ConcurrentHashMap<String, String>()
+
+    // ── Persistent Cache Helpers ─────────────────────────────────────────────
+
+    private fun getCachedBranchId(backend: Backend, slug: String): String? =
+        preferences.getString("$PREF_BRANCH_PREFIX${backend.name}|$slug", null)
+
+    private fun removeCachedBranchId(backend: Backend, slug: String) {
+        preferences.edit().remove("$PREF_BRANCH_PREFIX${backend.name}|$slug").apply()
+    }
+
+    private fun getCachedTachiId(backend: Backend, slug: String): String? =
+        preferences.getString("$PREF_TACHI_ID_PREFIX${backend.name}|$slug", null)
+
+    private fun saveCachedTachiId(backend: Backend, slug: String, mangaId: String) {
+        val key = "$PREF_TACHI_ID_PREFIX${backend.name}|$slug"
+        if (preferences.getString(key, null) != mangaId) {
+            preferences.edit().putString(key, mangaId).apply()
+        }
+    }
+
+    private fun removeCachedTachiId(backend: Backend, slug: String) {
+        preferences.edit().remove("$PREF_TACHI_ID_PREFIX${backend.name}|$slug").apply()
+    }
+
+    private fun getCachedTeamName(teamId: String): String? =
+        teamNameCache[teamId] ?: preferences.getString("$PREF_TEAM_PREFIX$teamId", null)?.also {
+            teamNameCache[teamId] = it
+        }
+
+    private fun saveBranchAndTeams(
+        backend: Backend,
+        slug: String,
+        branchId: String,
+        teams: Map<String, String>,
+    ) {
+        val branchKey = "$PREF_BRANCH_PREFIX${backend.name}|$slug"
+        val needBranchWrite = preferences.getString(branchKey, null) != branchId
+        val changedTeams = teams.filter { (id, name) ->
+            teamNameCache[id] != name && preferences.getString("$PREF_TEAM_PREFIX$id", null) != name
+        }
+        if (!needBranchWrite && changedTeams.isEmpty()) return
+
+        preferences.edit().apply {
+            if (needBranchWrite) putString(branchKey, branchId)
+            changedTeams.forEach { (id, name) ->
+                teamNameCache[id] = name
+                putString("$PREF_TEAM_PREFIX$id", name)
+            }
+            apply()
+        }
+    }
+
+    // ── HTTP / GraphQL Helpers ───────────────────────────────────────────────
 
     // Обычные браузерные заголовки (для Senkuro БЕЗ App-Id, чтобы не было задержки глав;
     // для Senkognito добавляем App-Id, чтобы веб-API отдавал 18+ / EXPLICIT тайтлы)
@@ -548,7 +604,7 @@ abstract class SenkuroCustom :
         return result
     }
 
-    // ── Details / Chapters (Web first + automatic cross-site & tachi fallback) ─
+    // ── Details / Chapters (Web first + cache + automatic fallback) ──────────
 
     override fun getMangaUrl(manga: SManga): String {
         val (backend, slug) = decodeMangaUrl(manga.url)
@@ -584,7 +640,33 @@ abstract class SenkuroCustom :
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
+        if (!fetchDetails && !fetchChapters) {
+            return SMangaUpdate(manga = manga, chapters = chapters)
+        }
+
         val (primaryBackend, slug) = decodeMangaUrl(manga.url)
+
+        // Быстрый путь для массового обновления библиотеки (1 запрос вместо 2)
+        if (!fetchDetails && fetchChapters) {
+            val cachedBranch = getCachedBranchId(primaryBackend, slug)
+            if (cachedBranch != null) {
+                val (chs, _) = safeCall { fetchChaptersByBranch(primaryBackend, cachedBranch) }
+                if (!chs.isNullOrEmpty()) {
+                    return SMangaUpdate(manga = manga, chapters = chs)
+                }
+                removeCachedBranchId(primaryBackend, slug)
+            }
+
+            val cachedTachiId = getCachedTachiId(primaryBackend, slug)
+            if (cachedTachiId != null) {
+                val (chs, _) = safeCall { fetchTachiChapters(primaryBackend, cachedTachiId) }
+                if (!chs.isNullOrEmpty()) {
+                    return SMangaUpdate(manga = manga, chapters = chs)
+                }
+                removeCachedTachiId(primaryBackend, slug)
+            }
+        }
+
         val order = listOf(primaryBackend) + Backend.entries.filter { it != primaryBackend }
         var lastError: Throwable? = null
 
@@ -595,7 +677,12 @@ abstract class SenkuroCustom :
             if (detail != null) {
                 if (detail.id.isNotBlank()) slugToIdCache["${backend.name}|${detail.slug}"] = detail.id
                 val updatedManga = if (fetchDetails) detail.toSManga(backend) else manga
-                val updatedChapters = if (fetchChapters) fetchAllChapters(backend, detail) else chapters
+                val updatedChapters = if (fetchChapters) {
+                    fetchAllChapters(backend, detail)
+                } else {
+                    cachePrimaryBranchAndTeams(backend, detail)
+                    chapters
+                }
                 return SMangaUpdate(manga = updatedManga, chapters = updatedChapters)
             }
         }
@@ -620,6 +707,7 @@ abstract class SenkuroCustom :
             } else {
                 chapters
             }
+            saveCachedTachiId(backend, slug, mangaId)
             return SMangaUpdate(manga = updatedManga, chapters = updatedChapters)
         }
 
@@ -638,6 +726,10 @@ abstract class SenkuroCustom :
     private suspend fun resolveMangaId(backend: Backend, slug: String): String? {
         val cacheKey = "${backend.name}|$slug"
         slugToIdCache[cacheKey]?.let { return it }
+        getCachedTachiId(backend, slug)?.let {
+            slugToIdCache[cacheKey] = it
+            return it
+        }
 
         val queryText = slug.replace('-', ' ').trim()
 
@@ -696,7 +788,7 @@ abstract class SenkuroCustom :
             .chunked(3)
             .joinToString(" ")
             .reversed()
-    
+
     private fun formatAlternativeNames(
         originalName: I18nTitle?,
         alternativeNames: List<I18nTitle>,
@@ -814,24 +906,34 @@ abstract class SenkuroCustom :
         }.forEach(::add)
     }
 
-    private suspend fun fetchAllChapters(backend: Backend, detail: MangaDetailDto): List<SChapter> {
-        val branch = detail.branches.firstOrNull { it.primaryBranch }
+    private fun pickPrimaryBranch(detail: MangaDetailDto): BranchDto? =
+        detail.branches.firstOrNull { it.primaryBranch }
             ?: detail.branches.firstOrNull { it.lang.equals("RU", ignoreCase = true) }
             ?: detail.branches.firstOrNull()
-            ?: return emptyList()
 
-        val teamNames = buildMap {
+    private fun cachePrimaryBranchAndTeams(backend: Backend, detail: MangaDetailDto): BranchDto? {
+        val branch = pickPrimaryBranch(detail) ?: return null
+        val freshTeams = buildMap {
             (branch.primaryTeamActivities + branch.teamActivities).forEach { act ->
                 act.team?.let { put(it.id, it.name) }
             }
         }
+        saveBranchAndTeams(backend, detail.slug, branch.id, freshTeams)
+        return branch
+    }
 
+    private suspend fun fetchAllChapters(backend: Backend, detail: MangaDetailDto): List<SChapter> {
+        val branch = cachePrimaryBranchAndTeams(backend, detail) ?: return emptyList()
+        return fetchChaptersByBranch(backend, branch.id)
+    }
+
+    private suspend fun fetchChaptersByBranch(backend: Backend, branchId: String): List<SChapter> {
         val result = mutableListOf<SChapter>()
         var cursor: String? = null
 
         do {
             val variables = WebChaptersVariables(
-                branchId = branch.id,
+                branchId = branchId,
                 after = cursor,
                 orderBy = OrderByDto(direction = "DESC", field = "NUMBER"),
             )
@@ -852,7 +954,7 @@ abstract class SenkuroCustom :
                     chapterNumber = ch.number.toFloatOrNull() ?: -1f
                     name = buildChapterName(ch.volume, ch.number, ch.name)
                     dateUpload = dateFormat.tryParseZonedDateTime(ch.createdAt)
-                    scanlators = ch.teamIds.mapNotNull { teamNames[it] }
+                    scanlators = ch.teamIds.mapNotNull(::getCachedTeamName)
                 }
             }
 
@@ -1018,11 +1120,12 @@ abstract class SenkuroCustom :
 
     private class SortFilter : Filter.Sort(
         "Сортировка",
-        arrayOf("По популярности", "Последняя глава"),
+        arrayOf("По популярности", "Последняя глава", "По рейтингу"),
         Selection(index = 0, ascending = false),
     ) {
         fun selectedField(): String = when (state?.index) {
             1 -> "LAST_CHAPTER_AT"
+            2 -> "SCORE"
             else -> "POPULARITY_SCORE"
         }
     }
@@ -1100,6 +1203,10 @@ abstract class SenkuroCustom :
         private const val ROOT_ELEMENTS = "TEFCRUw6Ng"
         private const val ROOT_TRAITS = "TEFCRUw6Mw"
         private const val ROOT_DEMOGRAPHY = "TEFCRUw6Nw"
+
+        private const val PREF_BRANCH_PREFIX = "branch|"
+        private const val PREF_TACHI_ID_PREFIX = "tachi_id|"
+        private const val PREF_TEAM_PREFIX = "team|"
 
         private const val PREF_DEFAULT_MODE = "pref_default_mode"
         private const val MODE_SENKURO = "senkuro"
